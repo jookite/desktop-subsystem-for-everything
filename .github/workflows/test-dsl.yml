@@ -1,0 +1,704 @@
+# DSL's kernel and a distribution on it. Started by hand; nothing starts it on a push.
+#
+#   kernel (x86_64, arm64, and arm64 for macOS) builds DSL's kernel, and checks that every option
+#     of dsl.config is in the configuration it was built with
+#   guest (x86_64, arm64) makes the guest's first files, installs Ubuntu Server 24.04 and compares
+#     its disk with the publisher's image, and the disk of one that comes in pieces with the
+#     publisher's squashfs
+#   boot (Linux on x86_64 and arm64, Windows on x86_64) installs and starts that Ubuntu with dsl:
+#     systemd comes up as the first process, only what an app needs runs, and it powers off by
+#     itself, twice; then
+#     `dsl shell` opens shells in it, `apt` reaches the network and installs packages, and the
+#     services the user turned on start again with it; Docker from Ubuntu's own packages runs
+#     containers; and a second Ubuntu runs beside it, which starts, ends and is set up by itself
+#
+# On Windows and macOS a distribution's processes run in compartments, which need the computer's
+# hypervisor. GitHub's ARM64 computers of both have none, so ARM64 is started on Linux alone,
+# where a process needs no compartment.
+name: DSL test
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_going:
+        description: "Go on past a file that does not compile, to list every error of the kernel"
+        type: boolean
+        required: false
+        default: false
+      only:
+        description: "Of the tests on a started Ubuntu, run those with this in their name"
+        type: string
+        required: false
+        default: ""
+  # Another workflow runs it as one of its jobs.
+  workflow_call:
+    inputs:
+      keep_going:
+        description: "Go on past a file that does not compile, to list every error of the kernel"
+        type: boolean
+        required: false
+        default: false
+      only:
+        description: "Of the tests on a started Ubuntu, run those with this in their name"
+        type: string
+        required: false
+        default: ""
+      without_boot:
+        description: "Only build the parts of an installer, and do not start Ubuntu"
+        type: boolean
+        required: false
+        default: false
+      kernel_source:
+        description: "Also keep the source of each kernel, which a release has beside its packages"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  # A run in progress always finishes, and only the newest waiting run stays.
+  group: dsl-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DISTRIBUTION: ubuntu-24.04
+  # Another one beside it.
+  SECOND: ubuntu-26.04
+
+jobs:
+  kernel:
+    name: Build the DSL kernel (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86_64, os: ubuntu-latest, arch: x86_64, host: "" }
+          - { name: arm64, os: ubuntu-24.04-arm, arch: arm64, host: "" }
+          - { name: "arm64, macOS", os: ubuntu-24.04-arm, arch: arm64, host: macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      DSX_KERNEL_ARCH: ${{ matrix.arch }}
+      DSX_KERNEL_HOST: ${{ matrix.host }}
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out
+      DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
+      CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 500M
+      # What the build writes into the kernel about who built it, and when, so that the same
+      # source is the same object on every run.
+      KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
+      KBUILD_BUILD_USER: dsx
+      KBUILD_BUILD_HOST: ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the build tools
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q clang lld llvm flex bison bc libelf-dev pahole ccache
+
+      # The macOS kernel's patches are applied to the source, so it has a copy of its own.
+      - name: Take the kernel's source from the cache
+        uses: actions/cache@v4
+        with:
+          path: .scratch/kernel-core/src
+          key: core-kernel-source${{ matrix.host && format('-{0}', matrix.host) }}-${{ hashFiles('dsx/kernel/linux/revision', matrix.host && format('dsx/kernel/linux/{0}/**', matrix.host) || 'dsx/kernel/linux/revision') }}
+
+      - name: Take the compiler's cache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: dsl-kernel-ccache-${{ matrix.arch }}${{ matrix.host }}-${{ hashFiles('dsx/kernel/linux/revision') }}-${{ hashFiles('dsx/kernel/linux/**', 'subsystems/dsl/kernel/**') }}
+          restore-keys: |
+            dsl-kernel-ccache-${{ matrix.arch }}${{ matrix.host }}-${{ hashFiles('dsx/kernel/linux/revision') }}-
+            dsl-kernel-ccache-${{ matrix.arch }}${{ matrix.host }}-
+
+      - name: Fetch the source if it is not there, and put the compiler cache to use
+        run: bash .github/scripts/kernel/core-build.sh setup
+
+      # It fails when an option's needs are not met, and names the option.
+      - name: Configure the kernel
+        run: bash subsystems/dsl/kernel/build.sh config
+
+      - name: Compile and link the kernel
+        run: bash .github/scripts/kernel/core-build.sh build subsystems/dsl/kernel/build.sh
+
+      # The build goes over the configuration once more, so what the kernel was built with is
+      # looked at here, not what it was asked to have.
+      - name: Check every option of dsl.config is in the kernel
+        run: |
+          missed=0
+          while read -r option; do
+            grep -qxF "$option" "$DSX_KERNEL_OUT/.config" || { echo "::error::the kernel does not have $option"; missed=1; }
+          done < <(grep '^CONFIG_' subsystems/dsl/kernel/dsl.config)
+          [ "$missed" = 0 ]
+
+      - name: Check what was linked
+        run: |
+          kernel="$DSX_KERNEL_OUT/vmlinux"
+          llvm-readelf -h "$kernel" > "$RUNNER_TEMP/header"
+          grep -E "Type:|Machine:|Entry point" "$RUNNER_TEMP/header"
+          grep -qE "Type:.*DYN" "$RUNNER_TEMP/header" || { echo "the kernel is no position independent image"; exit 1; }
+          if llvm-nm -u "$kernel" | grep -q .; then
+            echo "the kernel has undefined symbols:"; llvm-nm -u "$kernel"; exit 1
+          fi
+          llvm-size "$kernel"
+
+      - name: Upload the kernel and its configuration
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-kernel-${{ matrix.arch }}${{ matrix.host && format('-{0}', matrix.host) }}
+          path: |
+            .scratch/kernel-core/out/vmlinux
+            .scratch/kernel-core/out/.config
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Pack the kernel's source
+        if: inputs.kernel_source
+        run: |
+          bash .github/scripts/kernel/source-bundle.sh "${{ matrix.arch }}${{ matrix.host && format('-{0}', matrix.host) }}" \
+            "$DSX_KERNEL_OUT/.config" "$RUNNER_TEMP/kernel-source.tar.gz"
+
+      - name: Upload the kernel's source
+        if: inputs.kernel_source
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-kernel-source-${{ matrix.arch }}${{ matrix.host && format('-{0}', matrix.host) }}
+          path: ${{ runner.temp }}/kernel-source.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      # Saved when the build failed too: what it compiled before the error is not compiled again
+      # by the run that fixes it.
+      - name: Keep the compiler's cache
+        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+  guest:
+    name: Make the guest's first files and install Ubuntu (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the tools
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q attr llvm cpio xz-utils libxkbcommon-dev gpgv ubuntu-keyring
+          rustup target add ${{ matrix.target }}
+
+      - name: Make the first files
+        run: bash subsystems/dsl/guest/first-files.sh "$PWD/dsl-first-files.cpio" ${{ matrix.arch }}
+
+      # The guest's first program runs before there is a C library or a linker for it.
+      - name: Check the first files
+        run: |
+          mkdir "$RUNNER_TEMP/files"
+          (cd "$RUNNER_TEMP/files" && cpio -idm --quiet --no-absolute-filenames < "$GITHUB_WORKSPACE/dsl-first-files.cpio" && find . | sort)
+          test -x "$RUNNER_TEMP/files/init"
+          test "$(readlink "$RUNNER_TEMP/files/sbin/poweroff")" = /init
+          llvm-readelf -l "$RUNNER_TEMP/files/init" > "$RUNNER_TEMP/program"
+          if grep -q INTERP "$RUNNER_TEMP/program"; then echo "dsl-init is not static"; exit 1; fi
+          # What only a host with NVIDIA's driver uses is not in what every host has in memory.
+          if [ -e "$RUNNER_TEMP/files/dsl/cuda" ]; then echo "the CUDA libraries are in the first files"; exit 1; fi
+
+      # A Windows host with NVIDIA's driver shows the guest their folder.
+      - name: Make the guest's CUDA libraries
+        run: bash subsystems/dsl/guest/cuda/libraries.sh ${{ matrix.arch }} "$PWD/dsl-cuda-libraries"
+
+      - name: Check the guest's CUDA libraries
+        run: |
+          # The names programs load CUDA and NVML by.
+          for library in libcuda.so.1 libnvidia-ml.so.1; do
+            llvm-readelf -d "dsl-cuda-libraries/$library" | grep -F "[$library]"
+          done
+          # The versions the calls are linked by.
+          llvm-nm -D --defined-only dsl-cuda-libraries/libcuda.so.1 > "$RUNNER_TEMP/calls"
+          for call in cuInit cuMemAlloc_v2 cuLaunchKernel cuGetProcAddress_v2 cuGetExportTable; do
+            grep -qw "$call" "$RUNNER_TEMP/calls" || { echo "libcuda.so.1 has no $call"; exit 1; }
+          done
+
+      - name: Upload the guest's CUDA libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-cuda-libraries-${{ matrix.arch }}
+          path: dsl-cuda-libraries
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Take the publisher's image from the cache
+        uses: actions/cache@v4
+        with:
+          path: .scratch/dsl-image
+          key: dsl-image-${{ env.DISTRIBUTION }}-${{ matrix.arch }}-${{ hashFiles('subsystems/dsl/distros/pins') }}
+
+      # A download the cache has is not made again, and is checked as any other.
+      - name: Install Ubuntu as a user does
+        run: |
+          (cd subsystems/dsl && cargo build --release -p dsl-host-core --bin dsl)
+          dsl="subsystems/dsl/target/release/dsl"
+          image=.scratch/dsl-image/image
+          if [ ! -e "$image" ]; then
+            read -r sum url < <(awk -v id="$DISTRIBUTION" -v arch=${{ matrix.arch }} \
+              '$1 == id && $2 == arch { print $4, $7 }' subsystems/dsl/distros/pins)
+            mkdir -p .scratch/dsl-image
+            curl -fL --retry 3 -o "$image.part" "$url"
+            echo "$sum  $image.part" | sha256sum -c
+            mv "$image.part" "$image"
+          fi
+          "$dsl" --state "$PWD/.scratch/dsl-state" install --image "$image" "$DISTRIBUTION"
+          "$dsl" --state "$PWD/.scratch/dsl-state" list
+          ls -ls ".scratch/dsl-state/distros/$DISTRIBUTION"/*
+
+      # The disk is read by Linux's own file system: each file's bytes, owner, mode, time, names,
+      # device and extended attributes are those that tar gives the publisher's image.
+      - name: Compare the disk with the publisher's image
+        run: |
+          disk=".scratch/dsl-state/distros/$DISTRIBUTION/system/system.erofs"
+          disk_most=$(awk -v id="$DISTRIBUTION" -v arch=${{ matrix.arch }} \
+            '$1 == id && $2 == arch { print $6 }' subsystems/dsl/distros/pins)
+          test "$(stat --format=%s "$disk")" -le "$disk_most"
+          sudo modprobe erofs || sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+          sudo mkdir "$RUNNER_TEMP/system" "$RUNNER_TEMP/image"
+          sudo mount -t erofs -o loop,ro "$disk" "$RUNNER_TEMP/system"
+          sudo tar --numeric-owner --xattrs --xattrs-include='*' -xvJpf .scratch/dsl-image/image -C "$RUNNER_TEMP/image" \
+            > "$RUNNER_TEMP/names.txt"
+          # An image that says nothing of its topmost folder leaves it the time of this step here,
+          # and none on the disk.
+          grep -qxE '\./?' "$RUNNER_TEMP/names.txt" || sudo touch --date=@0 "$RUNNER_TEMP/image"
+          tell() {
+            sudo find . -type f -print0 | LC_ALL=C sort -z | sudo xargs -0 sha256sum
+            sudo find . -print0 | LC_ALL=C sort -z | sudo xargs -0 stat --format='%N %f %u %g %h %t:%T %.9Y'
+            sudo find . -print0 | LC_ALL=C sort -z | sudo xargs -0 getfattr --no-dereference --dump --match=- --encoding=hex
+          }
+          (cd "$RUNNER_TEMP/system" && tell) > "$RUNNER_TEMP/disk.txt"
+          (cd "$RUNNER_TEMP/image" && tell) > "$RUNNER_TEMP/image.txt"
+          sudo umount "$RUNNER_TEMP/system"
+          wc -l "$RUNNER_TEMP/image.txt"
+          grep -c '^security.capability' "$RUNNER_TEMP/image.txt"
+          diff "$RUNNER_TEMP/image.txt" "$RUNNER_TEMP/disk.txt" | head -40
+          cmp "$RUNNER_TEMP/image.txt" "$RUNNER_TEMP/disk.txt"
+
+      # The same user space as the publisher's squashfs has it, of which a distribution that comes in
+      # pieces is made.
+      - name: Make the list of Ubuntu's pieces
+        run: bash .github/scripts/dsl/system-pieces.sh ${{ matrix.arch }} .scratch/dsl-pieces .scratch/dsl-squashfs "$DISTRIBUTION"
+
+      - name: Compare the disk that comes in pieces with the publisher's squashfs
+        run: |
+          image=".scratch/dsl-squashfs/$DISTRIBUTION.squashfs"
+          subsystems/dsl/target/release/examples/pieces disk "$image" ".scratch/dsl-pieces/$DISTRIBUTION.pieces" "$RUNNER_TEMP/system.erofs"
+          sudo modprobe squashfs || sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+          sudo mkdir "$RUNNER_TEMP/squashfs"
+          sudo mount -t erofs -o loop,ro "$RUNNER_TEMP/system.erofs" "$RUNNER_TEMP/system"
+          sudo mount -t squashfs -o loop,ro "$image" "$RUNNER_TEMP/squashfs"
+          tell() {
+            sudo find . -type f -print0 | LC_ALL=C sort -z | sudo xargs -0 sha256sum
+            # A squashfs has whole seconds.
+            sudo find . -print0 | LC_ALL=C sort -z | sudo xargs -0 stat --format='%N %f %u %g %h %t:%T %Y'
+            sudo find . -print0 | LC_ALL=C sort -z | sudo xargs -0 getfattr --no-dereference --dump --match=- --encoding=hex
+          }
+          (cd "$RUNNER_TEMP/system" && tell) > "$RUNNER_TEMP/pieces.txt"
+          (cd "$RUNNER_TEMP/squashfs" && tell) > "$RUNNER_TEMP/squashfs.txt"
+          sudo umount "$RUNNER_TEMP/system" "$RUNNER_TEMP/squashfs"
+          rm "$RUNNER_TEMP/system.erofs"
+          wc -l "$RUNNER_TEMP/squashfs.txt"
+          diff "$RUNNER_TEMP/squashfs.txt" "$RUNNER_TEMP/pieces.txt" | head -40
+          cmp "$RUNNER_TEMP/squashfs.txt" "$RUNNER_TEMP/pieces.txt"
+
+      - name: Upload the list of Ubuntu's pieces
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-pieces-${{ matrix.arch }}
+          path: .scratch/dsl-pieces
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 3
+
+      - name: Upload the first files
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-first-files-${{ matrix.arch }}
+          path: dsl-first-files.cpio
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload the publisher's image
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-image-${{ matrix.arch }}
+          path: .scratch/dsl-image/image
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 1
+          compression-level: 0
+
+  boot:
+    name: Start Ubuntu Server 24.04 on the DSL kernel (${{ matrix.os }}, ${{ matrix.arch }})
+    needs: [kernel, guest]
+    # The kernels for other processors are not needed here: one that fails to build keeps this
+    # from nothing. A run started by hand has no such input, which counts as false, so the input
+    # says what is left out.
+    if: ${{ !cancelled() && !inputs.without_boot }}
+    strategy:
+      fail-fast: false
+      # One line for each host and processor.
+      matrix:
+        include:
+          - { os: windows-latest, arch: x86_64 }
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # A fault of the hypervisor may be in one maker's processors alone.
+      - name: Say which processor this computer has
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+      - uses: actions/checkout@v4
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            dsx -> target
+            subsystems/dsl -> target
+          key: dsl-boot-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      - name: Download the kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-kernel-${{ matrix.arch }}
+          path: .scratch/dsl-boot/kernel
+
+      - name: Download the first files
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-first-files-${{ matrix.arch }}
+          path: .scratch/dsl-boot/programs
+
+      - name: Download the guest's CUDA libraries
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-cuda-libraries-${{ matrix.arch }}
+          path: .scratch/dsl-boot/programs/cuda
+
+      - name: Download the list of Ubuntu's pieces
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-pieces-${{ matrix.arch }}
+          path: .scratch/dsl-boot/programs
+
+      - name: Download the publisher's image
+        uses: actions/download-artifact@v4
+        with:
+          name: dsl-image-${{ matrix.arch }}
+          path: .scratch/dsl-boot/image
+
+      # The programs together in one folder, as an installation has them. On Linux the program of
+      # a guest process is static, with the C library inside it.
+      # A run of one test on Linux has the kernel's process say what every thread of a host process
+      # that does not answer is in. That counts what it does, so what such a run measures has the
+      # cost of the counting in it.
+      - name: Put DSL's programs together
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          programs="$PWD/.scratch/dsl-boot/programs"
+          mv .scratch/dsl-boot/kernel/vmlinux "$programs/vmlinux"
+          end=; static=() says=()
+          if [ "$RUNNER_OS" = Windows ]; then end=.exe; else static=(-- -C target-feature=+crt-static); fi
+          if [ "$RUNNER_OS" = Linux ]; then (cd dsx && cargo build --release -p dsx-process --bin dsx-process-guard); fi
+          if [ "$RUNNER_OS" = Linux ] && [ -n "$ONLY" ]; then says=(--features dsx-process/settle-dump); fi
+          (cd subsystems/dsl
+           cargo build --release -p dsl-host-core -p dsl-host-cuda --bins
+           cargo build --release -p dsl-host-kernel --bin dsl-kernel "${says[@]}"
+           cargo rustc --release -p dsl-host-kernel --bin dsl-process "${says[@]}" "${static[@]}")
+          cp "subsystems/dsl/target/release/dsl-kernel$end" "subsystems/dsl/target/release/dsl-process$end" "$programs"
+          if [ "$RUNNER_OS" = Linux ]; then cp dsx/target/release/dsx-process-guard "$programs"; fi
+          cp "subsystems/dsl/target/release/dsl$end" "subsystems/dsl/target/release/dsl-hostd$end" "$programs"
+          cp "subsystems/dsl/target/release/dsl-cuda$end" "$programs"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp subsystems/dsl/target/release/{dsl-open,dsl-wm,dsl-app-window}.exe "$programs"
+            # The names of the functions, which a debugger looks for beside the programs.
+            cp subsystems/dsl/target/release/{dsl_kernel,dsl_process}.pdb "$programs"
+          fi
+          ls -l "$programs"
+
+      - name: Let the container make its user namespace
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/apparmor/allow-container-tests.sh .scratch/dsl-boot/programs
+
+      # What an installation does as the administrator, by the script it does it with. DSL itself
+      # runs as the runner's user, who has a service manager of their own here as at a desktop.
+      - name: Install DSL's programs as a package does
+        if: runner.os == 'Linux'
+        run: |
+          sudo bash subsystems/dsl/host/packaging/linux/give-privileges.sh .scratch/dsl-boot/programs
+          getcap .scratch/dsl-boot/programs/*
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          echo "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus" >> "$GITHUB_ENV"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user is-system-running || true
+
+      - name: Build the test
+        working-directory: subsystems/dsl
+        run: cargo test -p dsl-host-core --test boot --no-run
+
+      # What a failure is read with: the host's processor, its kernel and page size, and its room,
+      # of which each test's distribution takes more than a gigabyte.
+      - name: Say what computer this is
+        if: runner.os == 'Linux'
+        run: |
+          uname -a
+          getconf PAGESIZE
+          lscpu
+          free -m
+          df -h "$HOME" "$GITHUB_WORKSPACE"
+
+      # DSL's state is in a folder with a short name, as a user's is: the name of a socket on
+      # Linux is at most 107 bytes. One that is still running after ten minutes, or after the
+      # seconds the step names, is stopped, and on Windows says first where each of its threads is.
+      - name: Say how a test on Ubuntu runs
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          root="$GITHUB_WORKSPACE" state="$HOME/dsl-test"
+          if [ "$RUNNER_OS" = Windows ]; then
+            root="$(cygpath -m "$root")" state="$(cygpath -m "$RUNNER_TEMP")/dsl"
+          fi
+          {
+            echo "DSL_TEST_PROGRAMS=$root/.scratch/dsl-boot/programs"
+            echo "DSL_TEST_IMAGE=$root/.scratch/dsl-boot/image/image"
+            echo "DSL_TEST_DISTRIBUTION=$DISTRIBUTION"
+            echo "DSL_TEST_SECOND=$SECOND"
+            echo "DSL_TEST_STATE=$state"
+            echo "DSL_TEST_ONLY=$ONLY"
+          } >> "$GITHUB_ENV"
+          cat > .scratch/dsl-boot/told.sh <<'END'
+          # Runs a test, whose name is the last word. When it fails on Linux, says what the host's
+          # kernel said meanwhile, such as that it ended a program for its memory.
+          since="$(date +%s)"
+          "$@" && exit
+          code=$?
+          # A test that is stopped says no word of its end itself, and must not pass for one that
+          # did not fail. The run's first page has these lines. One begins its line, whatever the
+          # test wrote last.
+          name="${!#}" took="$(($(date +%s) - since))"
+          case "$code" in
+            124) echo; echo "::error title=A test was cut off::$name was cut off after $took s, and so it failed." ;;
+            *) echo; echo "::error title=A test failed::$name failed (exit code $code) after $took s." ;;
+          esac
+          if [ "$RUNNER_OS" = Linux ]; then
+            echo "== the host's kernel log since the test began"
+            sudo journalctl --dmesg --no-pager --since "@$since"
+          fi
+          exit "$code"
+          END
+          cat > .scratch/dsl-boot/test.sh <<'END'
+          if [[ "$1" != *"$DSL_TEST_ONLY"* ]]; then echo "not asked for"; exit; fi
+          limit="${2:-600}"
+          timed=(timeout "$limit")
+          export KERNEL_PROGRAMS="$DSL_TEST_PROGRAMS"
+          if [ "$RUNNER_OS" = Windows ]; then timed=(bash ../../.github/scripts/kernel/timed.sh "$limit"); fi
+          bash "${0%/*}/told.sh" "${timed[@]}" cargo test -p dsl-host-core --test boot -- --ignored --exact --nocapture "$1"
+          END
+
+      - name: Start Ubuntu twice
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh l_fr3_l_nfr1_a_distribution_comes_up_and_runs_only_what_an_app_needs
+
+      - name: Open shells in Ubuntu
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh l_fr6_a_shell_opens_in_the_distribution_and_starts_dsl_when_it_does_not_run
+
+      - name: Open a shell in the current folder
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh lfr12_a_shell_opens_in_the_hosts_current_folder_or_the_one_named
+
+      # It sets the computer's time zone, and back as it ends.
+      - name: Have Ubuntu in the computer's time zone
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh zones::l_fr1_a_distribution_is_in_the_hosts_time_zone_and_follows_it
+
+      - name: Find what Ubuntu writes among the host's files
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_x_fr6_what_the_user_writes_is_in_files_of_the_host_and_its_room_comes_back
+
+      - name: Open an Ubuntu that has the disk of DSL's first builds
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_a_distribution_with_the_old_disk_opens_with_all_its_files
+
+      - name: Encrypt a disk in a file with Ubuntu's own tools
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh user_files::l_fr15_the_users_own_tools_encrypt_a_disk_in_a_file
+
+      - name: Export Ubuntu and import it under another name
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr14_an_exported_distribution_is_the_same_under_another_name
+
+      - name: Make a distribution of a file that the user has
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr14_a_distribution_is_made_of_a_file_that_the_user_has
+
+      - name: Move Ubuntu to another folder and limit its size
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh tarballs::l_fr15_a_distribution_is_the_same_in_another_folder_and_keeps_to_its_limit
+
+      - name: Reach the network from Ubuntu
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh x_fr7_l_fr6_a_distribution_reaches_the_network_and_its_names
+
+      - name: Reach a server in Ubuntu at the host's localhost
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh x_fr7_a_server_in_a_distribution_is_reached_at_the_hosts_localhost
+
+      - name: Turn a port of Ubuntu off and move it
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh l_fr20_a_distributions_port_is_listed_turned_off_and_moved
+
+      - name: Install packages in Ubuntu
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh l_fr3_l_fr6_apt_installs_packages_and_their_programs_and_services_run
+
+      - name: Open a Wayland app and an X11 app of Ubuntu
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh windows::l_fr4_a_wayland_app_and_an_x11_app_each_open_one_window
+
+      - name: Start the services the user turned on in Ubuntu
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh l_fr3_only_the_services_the_user_turned_on_start_and_nothing_waits_for_them
+
+      - name: Run programs of Windows from Ubuntu
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh windows_programs::l_fr18_a_program_of_windows_runs_from_the_shell
+
+      - name: Give programs of Windows the terminal of Ubuntu's shell
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh windows_programs::l_fr18_a_program_of_windows_has_the_shells_terminal
+
+      - name: Run Docker in Ubuntu
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh docker::l_fr21_docker_from_the_distributions_packages_works_as_in_wsl 2400
+
+      # What the same computer needs for it without DSL, beside what the test above measured.
+      - name: Time a container of the runner's own Docker
+        if: >-
+          ${{ !cancelled() && runner.os == 'Linux' && contains(
+          'docker::l_fr21_docker_from_the_distributions_packages_works_as_in_wsl', inputs.only) }}
+        continue-on-error: true
+        run: |
+          image=mirror.gcr.io/library/busybox
+          docker pull --quiet "$image"
+          for turn in 1 2 3 4 5; do
+            begin=$(date +%s%N)
+            docker run --rm "$image" /bin/true
+            echo "docker run on the runner itself: $(( ($(date +%s%N) - begin) / 1000000 )) ms"
+          done
+
+      # From the publisher's server, as for a user: once to find what a first start reads, once with
+      # the whole image and once in pieces.
+      - name: Use an Ubuntu that comes in pieces
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr36_a_distribution_in_pieces_is_first_used_no_later_than_a_whole_one 2400
+
+      # It needs the list as the step before leaves it.
+      - name: Keep what the user installs in an Ubuntu that comes in pieces
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr38_what_the_user_installs_is_kept_with_what_it_needs 1200
+
+      - name: Remove and add features of an Ubuntu that comes in pieces
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr38_features_go_and_come_while_the_distribution_runs 1200
+
+      - name: Run what ran before without the publisher's server
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh pieces::x_fr37_without_a_connection_runs_what_ran_before_and_what_the_user_added 1200
+
+      # With what a first start reads in it, as a release has it.
+      - name: Keep the list of Ubuntu's pieces
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-pieces-recorded-${{ matrix.os }}
+          path: .scratch/dsl-boot/programs/*.pieces
+          include-hidden-files: true
+          retention-days: 7
+
+      # It downloads the second one from its publisher, as for a user.
+      - name: Run two distributions side by side
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: bash ../../.scratch/dsl-boot/test.sh two::l_fr10_l_fr11_l_fr13_l_fr19_two_distributions_each_go_their_own_way 1800
+
+      # The kernel places a program at random, so the start above may not meet a clash with the
+      # host's pages. This one meets it every time.
+      - name: Run a program in place of another
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        working-directory: dsx
+        run: |
+          export DSX_TEST_KERNEL_IMAGE="$GITHUB_WORKSPACE/.scratch/dsl-boot/programs/vmlinux"
+          export DSX_TEST_PROCESS_KERNEL="$GITHUB_WORKSPACE/.scratch/dsl-boot/programs/dsl-kernel"
+          bash "$GITHUB_WORKSPACE/.scratch/dsl-boot/told.sh" \
+            timeout 300 cargo test -p dsx-process --test exec_linux -- --ignored --exact --nocapture \
+            x_fr4_a_program_runs_in_place_of_another_wherever_the_kernel_puts_it
+
+      # What a program says of where it ended is read with the program itself.
+      - name: Keep DSL's programs of a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsl-programs-${{ matrix.os }}
+          path: |
+            .scratch/dsl-boot/programs/dsl*
+            .scratch/dsl-boot/programs/dsx-*
+          retention-days: 7

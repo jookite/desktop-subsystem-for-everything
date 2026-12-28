@@ -1,0 +1,171 @@
+# DSW on a Windows host. Started by hand; nothing starts it on a push.
+#
+# On each processor it checks the format and the lints, builds what is shipped with build.ps1, and
+# runs every test. On x86-64 a kernel of our own, put into a program file as the guest's system has
+# them, is started in the compartment of the kernel's process. No file of the guest's own system is
+# fetched, read or run.
+name: DSW test
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  # A run in progress always finishes, and only the newest waiting run stays.
+  group: dsw-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  RUST_BACKTRACE: "1"
+  MANIFEST: subsystems/dsw/Cargo.toml
+
+jobs:
+  # Only this image of the runners has Windows' whole driver kit.
+  driver:
+    name: Build the driver of the guest's disk
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and sign it for a test
+        shell: pwsh
+        run: |
+          ./subsystems/dsw/guest/disk/build.ps1 -Out .scratch/driver
+          $left = Get-ChildItem .scratch/driver | Where-Object Extension -in '.pfx', '.pvk', '.key'
+          if ($left) { throw "a key was left: $($left.Name)" }
+          (Get-AuthenticodeSignature .scratch/driver/dswdisk.sys).SignerCertificate.Subject
+
+      - name: Keep it
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsw-driver-x86_64
+          path: .scratch/driver
+          include-hidden-files: true
+          retention-days: 7
+
+  host:
+    name: Test the host's side (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      # The ARM64 runner image does not always carry a Rust toolchain.
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Show the host
+        run: |
+          New-Item -ItemType Directory -Force .scratch/logs | Out-Null
+          rustc -vV | Tee-Object .scratch/logs/host.txt
+          [Environment]::OSVersion.VersionString | Tee-Object -Append .scratch/logs/host.txt
+          whoami /groups | Out-File -Append .scratch/logs/host.txt
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: subsystems/dsw -> target
+          key: dsw-${{ matrix.os }}
+
+      - name: Check the format
+        run: cargo fmt --all --manifest-path $env:MANIFEST -- --check
+
+      - name: Check the lints
+        run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --manifest-path $env:MANIFEST -- -D warnings
+
+      # The next three run whatever the one before gave, so one run tells of every failure.
+      - name: Build what is shipped
+        if: ${{ !cancelled() }}
+        run: |
+          ./subsystems/dsw/host/packaging/windows/build.ps1 -Out .scratch/dsw *>&1 |
+            Tee-Object .scratch/logs/build.txt
+          foreach ($file in 'dsw.exe', 'dsw-open.exe', 'dsw-kernel.exe') {
+            if (-not (Test-Path ".scratch/dsw/$file")) { throw "$file was not built" }
+            $says = (Get-Item ".scratch/dsw/$file").VersionInfo
+            "$file is $($says.FileDescription) of $($says.ProductName) $($says.FileVersion)"
+            if ($says.FileDescription -notmatch 'DSW') { throw "$file does not say its name" }
+          }
+
+      # The tests look for what the workspace makes beside their own programs.
+      - name: Build the workspace
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --workspace --target ${{ matrix.target }} --manifest-path $env:MANIFEST
+
+      # What a test prints before it is done is a line without an end, which only a file has: a pipe shows it once the
+      # line is whole. So a run that hangs is cut off by its step, and the last step shows which test it was.
+      #
+      # One test compares with the image of the system's maker, which no runner has: it is named and left out.
+      - name: Run the tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        shell: cmd
+        run: >-
+          cargo test --locked --workspace --no-fail-fast --target ${{ matrix.target }} --manifest-path %MANIFEST% --
+          --include-ignored
+          --skip w_fr4_made_settings_are_those_of_the_makers_image
+          --skip w_fr4_the_settings_of_this_computers_system_are_made_of_its_parts
+          --skip w_fr8_the_files_of_ntfs_are_compared_with_those_that_windows_makes
+          --nocapture --test-threads=1 > .scratch\logs\tests.txt 2>&1
+
+      - name: Make the settings of a new system of the runner's parts
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        shell: cmd
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --manifest-path %MANIFEST% -p dsw-system --
+          --ignored --nocapture w_fr4_the_settings_of_this_computers_system_are_made_of_its_parts
+          > .scratch\logs\settings.txt 2>&1
+
+      - name: Compare the files of NTFS with those that Windows makes
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: cmd
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --manifest-path %MANIFEST% -p dsw-volume --
+          --ignored --nocapture w_fr8_the_files_of_ntfs_are_compared_with_those_that_windows_makes
+          > .scratch\logs\ntfs.txt 2>&1
+
+      - name: Test the kernel's own compartment and a file shown as memory
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        shell: cmd
+        run: >-
+          cargo test --locked --target ${{ matrix.target }} --manifest-path dsx/Cargo.toml
+          -p dsx-syscall -p dsx-memory --lib --
+          --include-ignored --nocapture --test-threads=1 bare:: shown_file::
+          > .scratch\logs\core.txt 2>&1
+
+      - name: Show what the tests said
+        if: always()
+        run: |
+          foreach ($log in 'tests', 'settings', 'ntfs', 'core') {
+            "=== $log"
+            Get-Content ".scratch/logs/$log.txt" -ErrorAction SilentlyContinue
+          }
+
+      - name: Keep the logs and the build
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsw-${{ matrix.target }}
+          path: |
+            .scratch/logs
+            .scratch/dsw
+          include-hidden-files: true
+          retention-days: 7

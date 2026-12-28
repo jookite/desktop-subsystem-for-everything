@@ -9,8 +9,8 @@ each Android task as a real desktop window. Windows comes first; the protocol an
 guest are platform neutral so Linux and macOS hosts can follow.
 
 - `dsa/`: all code. Nothing that builds lives outside it.
-  - `dsa/protocol/`: the single definition of the guest-host control messages, and the
-    generator for every language that speaks them.
+  - `dsx/protocol/` (in the shared core): the single definition of the guest-host control
+    messages, and the generator for every language that speaks them.
   - `dsa/host/core/`: the platform-neutral host (Rust): sessions, the app registry, the
     lifecycle policy.
   - `dsa/host/platform/windows/`: the Windows host: the Android VM (HCS), hvsocket, the
@@ -26,7 +26,9 @@ guest are platform neutral so Linux and macOS hosts can follow.
 - `docs/INTENT.md`: why the project exists, decisions (D1 onward), rejected alternatives.
 - `docs/RESEARCH.md`: the investigations behind decisions: what was checked, how, and what
   was found.
-- `docs/SPEC.md`: requirements (`FR-*`, `NFR-*`, `PR-*`) with acceptance criteria.
+- `docs/SPEC.md`: requirements with acceptance criteria. `X-FR-*` and `X-NFR-*` are the
+  shared core's, with the same number and text in both repositories (a core change edits both).
+  DSA's own are `FR-*`, `NFR-*` and `PR-*`; DSX's are `L-*`, `W-*` and `G-*`.
 - `docs/INTENT_legacy.md`, `docs/SPEC_legacy.md`: the VM structure `preview` ships up to 1.2.x,
   with the old IDs that existing test names use.
 - `PROJECT.md`: the roadmap: what comes next, deferred work, and questions not decided yet.
@@ -63,10 +65,11 @@ This file is shared by both repositories and kept identical in them (rule 5).
    is its own task, and each folder above appears with the change that moves real code
    into it.
 3. **The core (`dsx/`) is made of layers, one folder each.** The layers are those of the
-   architecture shared by every subsystem, except the kernel and the user's store services:
+   architecture shared by every subsystem, except the user's store services:
 
    | Folder | Layer |
    |---|---|
+   | `dsx/kernel/` | the guest's real kernel as a host process: the new `arch/` and what builds the kernel, one folder per kernel (`dsx/kernel/linux/`) |
    | `dsx/process/` | the guest's user space as the host sees it: a host process for each guest process, and its lifecycle |
    | `dsx/syscall/` | system call delivery from a guest process to its kernel |
    | `dsx/memory/` | app memory and its return to the host |
@@ -74,9 +77,28 @@ This file is shared by both repositories and kept identical in them (rule 5).
    | `dsx/hal/` | devices behind the HAL boundary: sound, camera, location, graphics, network, USB and the rest |
    | `dsx/window/` | one host window per guest window, and its title bar |
 
+   A kernel's own source is not vendored ("Where files go" 3): a script fetches the pinned
+   revision, and `dsx/kernel/` holds what the project writes for it. That is not a patch to
+   a library, so it never goes under `patches/` (6).
+
    The protocol and other code every layer uses sit beside the layers in `dsx/`. What a
    subsystem must implement for itself depends on the core and stays in
    `subsystems/<name>/`. A subsystem never keeps its own copy of something the core has.
+
+   **What the core has is used, by every subsystem** (owner, 2026-12-26). DSL kept a whole
+   distribution in one sparse file of 1 TiB, although the core had the file system that the
+   owner had chosen for every guest's files, and DSL's kernel was even built with it. Nobody
+   had looked, and the review looked only at whether it started. So:
+   - **Before the first line** of a subsystem's feature, its agent lists what `dsx/` has for it
+     and which decisions in `docs/INTENT.md` (of both repositories) speak of it. A brief
+     names them, or says that there are none and where this was looked up.
+   - **The pull request has that list**: for each part of the core that touches the feature,
+     used and where, or not used and why.
+   - "Not used" has two good reasons: only another guest needs it, or it does not fit yet. In
+     the second case the core is changed so that it fits. A second way beside it is not
+     written, not even for the time being.
+   - **The dispatching session checks the list against `dsx/` itself before merging.** Without
+     the list, or with a second version of something the core has, the change goes back.
 4. **Operating system differences are files, named the Kotlin Multiplatform way.** Inside a
    layer, the code common to every host has the plain name, and the code for one host or
    one family of hosts has the source set's name as a suffix, as Kotlin's coding conventions
@@ -88,12 +110,14 @@ This file is shared by both repositories and kept identical in them (rule 5).
    window.linuxX64.rs   Linux on x86_64 only
    window.mingw.rs      Windows
    window.macos.rs      macOS
+   window.posix.rs      every Linux host and every Apple host
    ```
 
    The suffixes follow Kotlin Multiplatform's default source set names (`linux`,
    `linuxX64`, `linuxArm64`, `mingw`, `mingwX64`, `apple`, `macos`, `macosArm64`, `ios`,
    `android`, `native`, `jvm`, `wasmJs`), so the same name means the same hosts in Rust and
-   Kotlin. Kotlin files use the same rule with source sets; Rust picks the file with
+   Kotlin. `posix` is the one custom source set group: every Linux host and every Apple
+   host, as `group("posix") { withLinux(); withApple() }`. Kotlin files use the same rule with source sets; Rust picks the file with
    `#[cfg]` and `#[path]` on the module. The common file never names an operating system
    API; only the suffixed files do. A difference between guests is not a suffix: it goes in
    that subsystem's folder under `subsystems/`.
@@ -107,14 +131,24 @@ This file is shared by both repositories and kept identical in them (rule 5).
      repository merged a core change, since GitHub sends it no event for the other
      repository. The commits keep their author and message, and get a
      `Core-Sync-From: <dsa|dsx>@<commit>` trailer. Commits that carry that trailer are not
-     sent back, so a change never echoes.
+     sent back, so a change never echoes. When commits do not apply one by one (their branch
+     settled a conflict in a merge commit, which is not replayed), the whole change since
+     the last sync goes as one commit that lists them, with a trailer for each. A run fails
+     when the two cores still differ afterwards (a merge commit changed files that no commit
+     carries); those files are then carried by hand.
+   - **A sync pull request is merged as soon as it appears.** It is never left open. The
+     session that merged a core change runs "Core sync" in the other repository right away
+     and merges the pull request it opens, in the same turn; a session that finds one open
+     merges it before other work. The reason: while it waits, the two cores differ, and
+     every further core change on either side makes the conflict larger.
    - A sync pull request is the bot's, not a contributor's. It is reviewed and merged in the
      repository it lands in. When both repositories changed the same lines, the conflict is
      resolved in that pull request, with DSX's core as the reference.
    - Do not edit `dsx/` or `AGENTS.md` in one repository to differ from the other on
      purpose. Something only one repository needs belongs outside `dsx/`, or in `PROJECT.md`
      and `docs/`, which are not synced.
-6. **Patches to libraries we depend on go under `patches/<library>/`.** Each library's
+6. **Patches to libraries we depend on go under `patches/<library>/`.** A guest's kernel is
+   a layer of the core, not such a library: its code is in `dsx/kernel/` (3). Each library's
    folder holds the patch files and a `README.md` that already contains the pull request
    text for that library's upstream (title and body, in the upstream's own language and
    conventions), so the patch can be offered upstream at any time. The README says which
@@ -205,6 +239,8 @@ only as being on `develop`.
     they are pushed; nobody waits for a pull request's checks. CI runs only on `develop`, and only
     when started by hand (nothing starts on a push to `develop`; Release sync starts on a push to `preview`), where the dispatching session builds and tests the integrated whole once and fixes what
     breaks there. Waiting for every branch's own run cost days of queues and conflicts.
+11. **A feature branch is merged, or it keeps absorbing `develop`.** "Not merged yet" is never the
+    whole decision: see "No-Drift Development".
 
 ## CI naming
 
@@ -279,7 +315,7 @@ Job names are English sentence case and say briefly what the job does. Matrix jo
    Ignored local directories (`.claude/`, `.scratch/`, `target/`, `build/`, `out/`) are not
    part of the tree and are covered by "Where files go" above.
 3. A crate, library or tool that needs a home goes inside the folder it belongs to
-   (`dsa/host/core/`, `dsa/protocol/codegen/`), not beside it.
+   (`dsa/host/core/`, `dsx/protocol/codegen/`), not beside it.
 4. Scripts that only CI runs live in `.github/scripts/`. `scripts/tests/` is the one test
    folder outside `dsa/`.
 
@@ -315,7 +351,8 @@ These bind the agent and whoever dispatches it equally.
    no host process starts is not delivered. The test is whether someone can use what you
    built without writing the missing piece themselves.
 3. **Whoever reads the report is bound by the same rule.** An "out of scope" in a report is
-   not an answer to be relayed onward; it is a thing to send back.
+   not an answer to be relayed onward; it is a thing to send back. A report of deleted code
+   comes with the list of "Removing or replacing code" 1, and is not accepted without it.
 4. **A background agent never waits on, watches, starts or re-runs CI, and never merges just
    to get a CI run.** It finishes when its change is merged and reports what was not verified.
    The dispatching session checks CI and screenshots on the newest `develop` commit, and sends
@@ -330,12 +367,14 @@ These bind the agent and whoever dispatches it equally.
    tests. Run it in your own worktree only.
 7. **Check that your change compiles before you push, through `scripts/compile-check.ps1`
    only.** It is the other exception to (1), approved by the owner on 2026-11-08: `cargo
-   check`, `cargo clippy` and `dotnet build` of the crates and projects you changed. The
-   script runs them on four cores at the lowest priority and one at a time across all
-   worktrees, so the owner's work keeps the rest of the machine; never run those commands any
-   other way. Running tests, `cargo build` of binaries for use, Gradle, Swift, the Android
-   image, the guest kernel and gfxstream stay forbidden. A clean check is not a test result:
-   CI still decides.
+   check`, `cargo clippy` and `dotnet build` of the crates and projects you changed, and
+   (approved on 2026-12-19) its `kernel-c` kind, which compiles the kernel C and assembly
+   files you changed under `dsx/kernel/linux/` in the build environment that
+   `scripts/kernel-toolchain.ps1` makes inside `.scratch/`. The script runs them on four
+   cores each at the lowest priority and at most two at a time across all worktrees (approved on
+   2026-12-25; of the kernel's kind one), so the owner's work keeps the rest of the machine; never run those commands any other way. Running tests,
+   `cargo build` of binaries for use, Gradle, Swift, the Android image, a link of the guest
+   kernel and gfxstream stay forbidden. A clean check is not a test result: CI still decides.
 8. **No avoidable cost, and none hidden.** Take the event the OS, the framework or the guest
    already gives over polling for the same fact; no timer, periodic query, cache or fixed
    delay that stands in for an event or papers over a cost; no extra thread, process, copy or
@@ -351,6 +390,8 @@ These bind the agent and whoever dispatches it equally.
    the work is not called done. On 2026-12-05 a merged change polled the screen orientation
    and cached it for 100 ms although every host sends an event when the screen turns, and the
    report said so.
+   On `develop`, "No-Drift Development" decides where it is removed: a compromise that affects
+   no other feature is merged and removed on a new branch at once, and it is still not called done.
 
 ## Window behaviour changes
 
@@ -370,6 +411,48 @@ agent with its own idea of the original behaviour, left the windows worse than 1
    compares the captures with 1.0.0. Until then the change is "merged, not verified".
 4. **A requirement does not move to fit the code.** If SPEC and the owner's description
    disagree, ask; do not edit FR-4 to match an implementation.
+
+## Removing or replacing code
+
+These come from 2026-12-23. Taking the VM out of the Windows host on 2026-12-20 also took out
+features that have nothing to do with a VM: the add-on disk (Google Play, ARM translation),
+the reasons a boot stalls or virtualization is off, freeze, the power hints. Hiding `su` was
+never carried to the new kernel. The work had been sorted by the file the code sat in ("the VM's
+modules"), not by what it did for the user. The traits' default methods did nothing, so a
+launcher without a feature still compiled. Its tests were deleted with it. The dispatching
+session looked at the build and the boot, and passed over a commit body that named the loss.
+Nobody noticed for three days, until the owner asked.
+
+1. **List behaviours, not files, before anything is deleted.** The list has a line for each
+   thing the code does that a user, an app or another part can notice: a feature, an event, a
+   message, a setting, a reason shown, a limit, memory given back. Each line gives its SPEC
+   item (or says that it has none), where it lives after the change, and the test that holds
+   it there. The list goes into the pull request. Code that sits in a part to be removed is
+   not removable for that reason.
+2. **"Only the old structure needs it" has to be shown.** Say what a user would lose without
+   it. If the answer is a behaviour the SPEC or 1.0.0 has, it is moved, not deleted. A brief
+   never calls something removable before its SPEC item was read, and an agent that finds such
+   an error in its brief stops there and says so.
+3. **The new home comes first.** Code goes only when its behaviour works in its new place, in
+   the same pull request or an earlier one that is merged. A gap that is meant to be filled
+   later is not deleted yet.
+4. **What is missing does not compile.** A trait that a host or a launcher implements has no
+   default method that quietly does nothing or answers "not supported". One that truly has
+   nothing to give says so in its own code, with the reason.
+5. **A test is deleted only with its successor named.** The list of (1) has every deleted or
+   renamed test, with the test that now covers the same behaviour, or why the behaviour is gone.
+   A test the SPEC names is never left without one: a rename changes the name in the SPEC in
+   the same pull request, and a requirement without a test goes to the owner.
+6. **The dispatching session checks the list itself before merging.** It compares the list with
+   the deleted lines, the deleted tests and the SPEC items they name, and reads every "removed"
+   in a commit body as a question. A build, a boot and a green CI do not answer it: they cannot
+   show a feature that is gone together with its test. Without the list, or with a line that has
+   no new home, the change goes back.
+7. **A replacement is finished when it does what the old one did.** Before a part of a new
+   structure is called done, it is compared with 1.0.0 and with each SPEC item it carries,
+   including what the structure promises (no second copy of a file, memory given back, events
+   and no timers). A promise that was not measured or tested stays open in `PROJECT.md`, by
+   name.
 
 ## Answering the owner
 
@@ -394,6 +477,38 @@ quoted figures from before 1.0 as current, and made issues when asked for pull r
    Say what you will do and wait when the next step is the owner's choice. On 2026-11-23 a
    session started reverting a merged change while the owner's question was still
    unanswered.
+7. **Look for the better way before asking, not after.** A question to the owner comes with
+   the research already done: the other ways to meet the same need, what each costs, which
+   of them keep the SPEC as it is, and which one to take. First look for a way that needs no
+   exception to a requirement; ask for an exception only after showing that no other way
+   works, and say what was checked. Never ask whether to research further: if a better way
+   may exist, look for it, then ask once with the result. When the research leaves one way
+   that fits the SPEC, take it and say so instead of asking. On 2026-12-17 a session asked
+   for an exception to FR-28 (a network device in the guest kernel), and the way that needs
+   no exception was found only after the owner told it to research.
+8. **Judge a trade-off against the whole intent before asking.** When a choice would give
+   up part of a goal, first restate the project's purpose and every condition it must meet
+   (INTENT §1 and §2, and the conditions of the decision involved, such as D1's
+   compatibility, memory and sandbox), then weigh each option against all of them. An option
+   that gives up one of those conditions or a hard constraint is not a recommendation: it
+   shows that the search is not finished. Look for the way that keeps every condition, often
+   one level lower (in `arch/`, in a hook the upstream already has), before offering the
+   owner a choice between two losses. Ask only when that search fails, and say what was
+   checked and which condition each remaining option costs. On 2026-12-20 a session asked
+   whether to run the macOS guest kernel with 16 KiB pages, which breaks app compatibility,
+   as the only alternative to a VM, which D1 removed. Only after the owner told it to restate
+   the project's purpose did it find the way that keeps 4 KiB pages.
+9. **When only two options with a trade-off seem left, reason dialectically.** Take one as
+   the thesis and the other as the antithesis. For each, write down what it keeps and what
+   it gives up, and find why each loss happens: the mechanism or assumption that forces it.
+   Then build the synthesis: a third design that keeps what both keep, by removing or moving
+   the cause of each loss rather than choosing between the losses. In the 16 KiB case, the
+   thesis (a 16 KiB kernel) kept "no VM" and lost compatibility because the kernel's own
+   mappings had to match the host's page; the antithesis (a 4 KiB kernel in a VM) kept
+   compatibility and lost "no VM" because only a VM gave 4 KiB mappings. The synthesis
+   keeps 4 KiB guest pages and makes only the kernel's own mappings 16 KiB-granular. Bring
+   the owner the synthesis, or, if none holds, the thesis, the antithesis and why each
+   attempted synthesis failed.
 
 ## When something breaks
 
@@ -495,6 +610,26 @@ Not everything can be automated. IME behaviour, resizing and the clean install a
 checklists (SPEC §6). When a requirement can only be checked by hand, say so in the SPEC item
 instead of leaving it untested silently.
 
+## No-Drift Development
+
+SDD says what to build, TDD how it gets built, and No-Drift Development (NDD) when it joins the
+rest. Several agents change `develop` at once, so a branch that lives apart becomes harder to merge
+every hour. A feature branch therefore never drifts: it is merged, or it keeps up.
+
+1. **Decide the same turn.** When a branch is finished but not perfect, choose one of the two below.
+   "Do not merge it yet" is not a decision by itself.
+2. **Merge, and fix on a new branch.** This is the default. The branch goes into `develop` right away.
+   What is still missing is solved on a new branch from `develop` with a new pull request. The merged
+   pull request names what is missing, and `PROJECT.md` lists it until the new one is in.
+3. **Absorb, only when merging would hurt others.** That is when the change does not work at all, or
+   when what it lacks can affect other features that are being added. The branch stays open and
+   merges `develop` into itself (never a rebase) whenever `develop` has moved, at the latest before
+   each CI run and at the end of each turn of work on it. Conflicts are settled then, while they are
+   small, so that the branch merges at once when it is ready.
+4. **A failure is first shown to be the branch's own.** One that `develop` has fixed already only says
+   that the branch did not absorb.
+5. **Only for `develop`.** `preview`, `release` and `main` keep their own rules ("Branches" 1).
+
 ## WSA as the baseline
 
 WSA's user experience is the floor, not the model. Everything WSA offered is provided, and
@@ -529,10 +664,12 @@ Never introduce anything that violates these. If a task seems to require it, sto
 ## Architecture rules
 
 - **Two structures, one per branch.** `preview` (1.2.0) keeps today's structure: the
-  dedicated VM below. `develop` (1.3.0) builds the new one: the guest's real kernel as one
+  dedicated VM below, and 1.2 is its last minor (v1). `develop` (2.0) builds the new one: the guest's real kernel as one
   host process, and every guest process as a host process with its own isolation
   compartment (D1). A bug fix for the VM goes to `preview`; work on the new structure goes
-  to `develop` and never back into `preview`.
+  to `develop` and never back into `preview`. When 2.0 ships, `preview` is split off as
+  `preview-v1` and keeps 1.2.x going for about a year. The code that carries a VM user's
+  `/data` into the new structure lives there, never in `develop`.
 - **The new structure (D1), on `develop`.** No VM. The real kernel runs as a host program
   (`dsa-kernel.exe` on Windows); only its `arch/` is new, and everything above it (VFS,
   network, scheduler, memory management, SELinux) stays the real kernel's. Each Android
@@ -558,8 +695,7 @@ Never introduce anything that violates these. If a task seems to require it, sto
   the host, and a host compositor that owns one native window per task. Control messages go
   over the control channel, never over adb.
 - **Graphics (D4).** Every app's OpenGL ES driver is ANGLE. Vulkan runs on the host through
-  remoting. The dxg path is research, recorded in `docs/RESEARCH.md`, until the owner
-  decides otherwise.
+  remoting. The dxg path is not used: it belongs to a VM, and the new structure has none.
 - **The boundary is the HAL (D5).** The kernel, ART and the framework stay in the guest.
   Devices move to the host behind guest HAL services. On `preview` they send generated
   protocol messages over vsock (hvsocket on Windows); on `develop` the kernel process calls
@@ -633,6 +769,24 @@ Never introduce anything that violates these. If a task seems to require it, sto
   declares, a folder only Android 17's system has). Check what a change names against each
   release, give the image tests each release's case, say so in every brief that touches the
   image, and run the Image test with `android: all` before a release.
+- **Every processor the image is made for, not only the one that boots in CI.** A change to
+  what goes into the image is checked for x86_64 and for arm64, on each Android release. A
+  file built once and used for both has a test showing it holds no native code, or takes its
+  native code from a build for that processor. A pull request names each processor it did not
+  check, and one that changes the image goes into no release before the Image test passes with
+  `android: all`. The reason: 1.1.1's arm64 image of Android 17 carried a Bluetooth app built
+  only for x86_64 and could not start. The pull request that added it said it had been neither
+  built nor tested and never mentioned arm64, and it was merged all the same.
+- **A change to what a shared value means is followed into every processor's own code.** When a
+  change gives a pointer, a field, a structure or a default another meaning, or relies on a
+  feature the platform has, look for its users in the code only x86_64 and only arm64 compile
+  (`#ifdef CONFIG_ARM64`, `arch/arm64/`, `target_arch`), in our code and in the upstream source
+  it touches, and change them in the same pull request. If the feature is off on one processor,
+  the change makes it work there too. What can be caught by a build or a test gets one that
+  runs on both processors: a note in the pull request stops nothing. The reason: on an ARM64 PC
+  7 of 15 boots panicked because a patch to neutral VMBus code changed a parent pointer that
+  only the arm64 PCI code reads as another type, and memory never grew there because arm64
+  turned the hot-add it relied on off.
 - A milestone is complete only when its SPEC acceptance criteria pass. Report failures with
   actual output; do not mark items `Done` on assumption.
 - Manual checks (SPEC §6) run on an installed build on real Windows hardware, and the result

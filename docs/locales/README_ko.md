@@ -21,7 +21,8 @@ DSX는 다른 운영체제의 앱을 앱마다 호스트 창 하나로 데스크
 운영체제의 진짜 커널과 진짜 라이브러리가 있습니다. DSX는 하이퍼바이저와 호환 레이어 사이에
 있습니다. 가상 머신이 아니고, Wine처럼 게스트를 다시 구현하지도 않습니다.
 
-DSX는 설계 단계입니다. 아직 나온 릴리스가 없습니다.
+DSX는 첫 사전 릴리스인 [v0.0.1](https://github.com/thisisthepy/desktop-subsystem-for-everything/releases/tag/v0.0.1)이 나왔습니다.
+DSL은 Linux 앱을 돌립니다. DSW와 DSG는 아직 앱을 돌리지 못합니다.
 
 ## 게스트
 
@@ -57,8 +58,8 @@ Android 앱은 형제 프로젝트인
 ## 무엇이 다른가
 
 - **진짜 커널이 호스트 프로세스 하나로 돕니다.** Linux는 커널의 `arch/`만 새로 만들고, 그
-  위는 모두 진짜 커널입니다. DSW는 진짜 Windows NT 커널의 하드웨어 층을 설치할 때 패치합니다.
-  DSG는 진짜 XNU를 돌립니다.
+  위는 모두 진짜 커널입니다. DSG는 진짜 XNU를 돌립니다. DSW가 Windows를 어떻게 돌릴지는
+  아직 정하는 중입니다.
 - **게스트 프로세스마다 격리 칸이 붙은 호스트 프로세스 하나입니다.** CPU의 가상화 기능이
   고치지 않은 앱 코드의 시스템 콜을 빠짐없이 잡아 커널 프로세스로 넘깁니다. 격리 칸에는
   커널이 없으므로 부팅할 VM이 없습니다.
@@ -86,7 +87,7 @@ Server는 24.04 LTS부터 지원하고, Canonical의 표준 지원이 끝난 LTS
 
 ### DSW
 
-DSW는 자기가 돌릴 Windows 빌드를 정하고, 커널 패치를 그 빌드에 맞춥니다.
+DSW는 자기가 돌릴 Windows 빌드를 정하고, 그 파일을 고치지 않습니다.
 
 <p align="center">
   <img src="../../.github/assets/dsw-support.svg" alt="DSW는 26H2를 지원합니다" width="860">
@@ -123,11 +124,18 @@ DSX는 아직 초기이고 안정화 중이라, 고칠 방법을 몰라도 알�
   버그 수정 풀 리퀘스트는 `preview`로, 새 기능은 `develop`으로 열어 주세요. 커밋 하나에 논리적 변경 하나, 동작 변경마다
   테스트 하나를 둡니다. 생성된 프로토콜 코드는 손으로 고치지 않습니다. 글에 em 대시를 쓰지
   말아 주세요. 저장소 검사가 거부합니다.
+- **일하는 방식.** 세 가지 개발 방법을 함께 씁니다.
+  - **SDD(Spec Driven Development)**: 코드보다 요구 사항을 먼저 적고 합의합니다.
+  - **TDD(Test Driven Development)**: 실패하는 테스트를 먼저 쓰고, 변경으로 통과시킵니다.
+  - **NDD(No-Drift Development)**: 기능 브랜치는 바로 `develop`에 병합하고, 부족한 부분은 새 브랜치에서 고칩니다. 다른 작업을 망가뜨릴 브랜치만 열어 두며, 그동안 `develop`을 계속 병합해 받아들입니다.
 
 ## 라이선스
 
 [Apache-2.0](https://github.com/thisisthepy/desktop-subsystem-for-everything/blob/main/LICENSE).
 서드파티 구성 요소는 각자의 라이선스를 따릅니다.
+
+Windows 호스트에서 게스트의 파일을 `\\dsx`에 보여 주는 데에는 WinFsp를 씁니다.
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp).
 
 ## 상표
 

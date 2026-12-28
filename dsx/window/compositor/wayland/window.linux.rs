@@ -1,0 +1,1423 @@
+//! A task's toplevel: its surface, its buffers, its title bar, and the window rules' changes
+//! applied to it.
+
+use std::time::Instant;
+
+use crate::compositor::caption::{
+    scaled, shown_tone, AppTitleBar, BandSample, CaptionButton, CaptionLayout, CaptionState,
+    CaptionTone, TITLE_TEXT_AT_100,
+};
+use crate::compositor::caption_icon::{background_luminance, caption_icon_source, IconLook};
+use crate::compositor::task_windows::WindowChange;
+use crate::compositor::window_hosts::FromHost;
+use crate::compositor::window_mode::{picture_in_picture_place, WindowMode};
+use crate::ime::ImeCursor;
+use crate::input::PointerMapper;
+use crate::keys::KeyMapper;
+use crate::screenshot::WindowPicture;
+use crate::tasks::AppLook as App;
+use crate::window_words::WindowWord;
+use wayland_client::protocol::wl_surface::{self, WlSurface};
+use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::{
+    self, ZxdgToplevelDecorationV1,
+};
+use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+
+use super::framed::DesktopFrame;
+use super::shm::{set_scale, ShmBuffer};
+use super::State;
+use crate::compositor::drawn_title_bar::{
+    frame_band_sample, place_text, BandArt, CaptionIcon, TitleBar,
+};
+use crate::compositor::task_frames::Frame;
+use crate::compositor::text::Text;
+use crate::compositor::toplevel::{FrameLayout, Reported, States, Toplevel};
+use crate::input::text_input_v3::TextInputV3;
+
+/// How many buffers a window cycles through, so it can draw while the desktop reads one.
+const BUFFERS: usize = 3;
+
+/// The color a window shows before its task's first frame.
+const BLANK: u32 = 0x00_20_20_20;
+
+/// The margin of a picture-in-picture window from the work area's corner, at 100%.
+const PIP_MARGIN: i32 = 16;
+
+/// One task window.
+pub struct Window {
+    pub model: Toplevel,
+    pub surface: WlSurface,
+    xdg_surface: XdgSurface,
+    pub toplevel: XdgToplevel,
+    pub(crate) decoration: Option<ZxdgToplevelDecorationV1>,
+    buffers: Vec<ShmBuffer>,
+    /// Whether the first configure has been acknowledged; nothing is drawn before.
+    pub(crate) configured: bool,
+    /// The frame shown last (without the title bar), drawn again when the title bar changes.
+    pub(crate) last: Option<Frame>,
+    /// A frame that waits for a free buffer.
+    waiting: Option<Frame>,
+    pub caption: CaptionState,
+    /// The tone the app asked for; `None` when it expressed nothing, and the pixels under
+    /// the band decide ([`shown_tone`]).
+    pub tone: Option<CaptionTone>,
+    pub pointer: PointerMapper,
+    /// Whether the pointer is locked, and for what: a pointer capture of the task's app.
+    pub lock: crate::pointer_lock::PointerLock,
+    /// What holds the pointer while it is locked.
+    pub(crate) held: Option<super::pointer_lock::HeldPointer>,
+    pub keys: KeyMapper,
+    pub ime: TextInputV3,
+    pub ime_cursor: Option<ImeCursor>,
+    /// When the title bar was last clicked, and where on the window, for a double click.
+    pub last_caption_click: Option<(Instant, (f64, f64))>,
+    /// Whether the window was reported to the window rules as opened (with its DPI).
+    pub dpi_told: bool,
+    /// Crops a GPU image to the frame in it, when frames come as dmabufs.
+    pub(crate) viewport: Option<wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport>,
+    /// Says the window's scale where the desktop has scales between the whole ones, for a guest
+    /// that draws at them ([`GuestModel::fractional_scales`]). The desktop's whole scales are
+    /// not listened to then.
+    ///
+    /// [`GuestModel::fractional_scales`]: crate::guest_model::GuestModel::fractional_scales
+    pub(crate) fractional: Option<WpFractionalScaleV1>,
+    /// The title bar's buttons over a GPU frame, which the CPU cannot draw into.
+    pub(crate) caption_layer: Option<super::gpu::CaptionLayer>,
+    /// The frame over the window's fill, while a GPU frame does not cover the window.
+    pub(crate) frame_layer: Option<super::gpu::FrameLayer>,
+    /// The GPU frame shown last, drawn again when the title bar changes.
+    pub(crate) last_gpu: Option<(u32, crate::compositor::task_frames::GpuFrame)>,
+    /// The surface it was given to.
+    pub(crate) gpu_target: Option<WlSurface>,
+    /// Where the GPU frames changed since the window last committed one (`frame_damage`).
+    pub(crate) damage: crate::compositor::frame_damage::FrameDamage,
+    /// The phase of the display's refresh under the window, last reported (`presented`).
+    pub(crate) vsync: crate::compositor::host_vsync::PhaseWatch,
+    /// The tone the caption glyphs are drawn in now: `tone` when the app asked for one, else
+    /// what the pixels under the band call for, and the fill's tone over a band the window
+    /// fills ([`shown_tone`]). `None` while neither a sample nor the app has decided it, when
+    /// the glyphs are drawn in the default tone.
+    shown_tone: Option<CaptionTone>,
+    /// The band's fill and lightness over GPU frames, as sampled last, and when it was sampled.
+    pub(crate) gpu_band: BandSample,
+    pub(crate) band_probed: Option<Instant>,
+    /// Move or Size, chosen in the window menu: the next press in the window starts it.
+    pub(crate) armed: Option<crate::compositor::drawn_window_menu::MoveSize>,
+    /// Where the task is shown while in picture-in-picture, instead of its toplevel.
+    pub(crate) pip: Option<super::pip::Pip>,
+    /// For the window of a dialog of the system about one task (an app not responding): that
+    /// task, whose toplevel is this one's parent ([`State::own_dialog`]).
+    pub(crate) dialog_owner: Option<i32>,
+    /// The task whose window this one is a dialog of, as its app said, open or not, and the one
+    /// whose toplevel is this one's parent for it ([`State::follow_owners`]).
+    pub(crate) owned_by: Option<i32>,
+    /// For a popup of an app's window: the window it is one of.
+    pub(crate) popup_of: Option<i32>,
+    /// What the app draws of its window's frame, and what the desktop does.
+    pub(crate) own_frame: Option<crate::window_words::OwnFrame>,
+    pub(crate) desktop_frame: DesktopFrame,
+    /// How far below the window's top its own surface begins, in logical units: a desktop app's
+    /// buffer is on that surface, and the title bar above it.
+    pub(crate) content_top: i32,
+    /// How the app has the pointer look over what it draws.
+    pub(crate) look: crate::window_words::PointerLook,
+    pub(crate) parent: Option<i32>,
+    /// How a guest that follows its windows was last told the window is shown.
+    pub(crate) place_told: Option<crate::window_words::WindowPlace>,
+    /// For an overlay's window: what the window rules last said of it.
+    pub(crate) overlay: Option<super::pip::OverlayAt>,
+    /// Whether the app draws its own title bar, and whether the icon's cell shows the back
+    /// arrow.
+    pub title_bar: TitleBar,
+    /// What the title bar shows of the app's key map, and the words it shows it in: its cells
+    /// stand left of the buttons while the app has a map.
+    pub(crate) key_map_caption: Option<(
+        crate::key_map_hud::CaptionKeyMap,
+        crate::ui_text::key_map::HudText,
+    )>,
+    /// The app's title bar icon: its adaptive icon's foreground, else its whole icon.
+    pub(crate) icon: CaptionIcon,
+    /// Whether the app supports several windows, so the window menu offers New window.
+    pub multiple_windows: bool,
+    /// The app's name as drawn last: the name, the size it was drawn for, and its coverage.
+    title_text: Option<(String, (u32, u32), Vec<u8>)>,
+    /// The band drawn last, and what it was drawn from, so an unchanged band is not drawn
+    /// again for every frame.
+    band: Option<(BandKey, Vec<u8>)>,
+}
+
+/// What a title bar band is drawn from.
+#[derive(Debug, Clone, PartialEq)]
+struct BandKey {
+    layout: CaptionLayout,
+    dpi: u32,
+    tone: CaptionTone,
+    state: CaptionState,
+    title_bar: TitleBar,
+    title: String,
+    fill: Option<u32>,
+    /// How the icon is drawn: as it is, or on a plate over a band it would vanish into.
+    icon: Option<IconLook>,
+    /// What the key map cells show.
+    key_map: Option<crate::key_map_hud::CaptionKeyMap>,
+}
+
+/// What a window shows of its app besides its frames.
+#[derive(Debug, Clone, Default)]
+pub struct AppLook {
+    /// The PNG the title bar draws.
+    pub caption_icon_png: Vec<u8>,
+    /// Whether it is an adaptive icon's foreground alone, with no plate behind it.
+    pub caption_icon_logo: bool,
+    /// For an adaptive icon, the whole icon, drawn where its foreground alone would vanish
+    /// into the band; empty otherwise.
+    pub caption_whole_png: Vec<u8>,
+    pub multiple_windows: bool,
+}
+
+impl AppLook {
+    pub fn of(app: &impl App) -> AppLook {
+        let icon = caption_icon_source(app.icon_png().to_vec(), app.caption_icon_png().to_vec());
+        AppLook {
+            caption_icon_png: icon
+                .as_ref()
+                .map(|icon| icon.caption_png().to_vec())
+                .unwrap_or_default(),
+            caption_icon_logo: icon.as_ref().is_some_and(|icon| icon.is_logo()),
+            caption_whole_png: icon
+                .as_ref()
+                .and_then(|icon| icon.whole_png())
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default(),
+            multiple_windows: app.multiple_windows(),
+        }
+    }
+
+    /// The title bar icon this look draws.
+    fn caption_icon(&self) -> CaptionIcon {
+        if self.caption_icon_logo {
+            CaptionIcon::logo(&self.caption_icon_png, &self.caption_whole_png)
+        } else {
+            CaptionIcon::new(&self.caption_icon_png)
+        }
+    }
+}
+
+impl State {
+    /// Opens the task's window.
+    pub(crate) fn open_window(
+        &mut self,
+        task_id: i32,
+        package: &str,
+        title: &str,
+        size: (u32, u32),
+    ) {
+        if self.windows.contains_key(&task_id) {
+            return;
+        }
+        let surface = self.compositor.create_surface(&self.qh, task_id);
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &self.qh, task_id);
+        let toplevel = xdg_surface.get_toplevel(&self.qh, task_id);
+        toplevel.set_app_id((super::desktop_names().app_id)(package));
+        toplevel.set_title(title.to_string());
+        let decoration = self.decorations.as_ref().map(|manager| {
+            let decoration = manager.get_toplevel_decoration(&toplevel, &self.qh, task_id);
+            decoration.set_mode(if self.desktop_draws_bars() {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
+            } else {
+                zxdg_toplevel_decoration_v1::Mode::ClientSide
+            });
+            decoration
+        });
+        let desktop_frame = if self.desktop_draws_bars() {
+            DesktopFrame::Asked
+        } else {
+            DesktopFrame::None
+        };
+        let fractional = self.watch_scale(&surface, task_id);
+        let look = self.app_looks.get(package).cloned().unwrap_or_default();
+        let names = super::desktop_names();
+        let mut model = Toplevel::new(names.model, task_id, package, title, size);
+        model.desktop_app = names.guest_model.follows_windows;
+        model.own_bar = desktop_frame == DesktopFrame::None;
+        let (width, height) = model.to_logical(size);
+        xdg_surface.set_window_geometry(0, 0, width, height);
+        // The first commit, with no buffer, asks the desktop for the first configure.
+        surface.commit();
+        self.windows.insert(
+            task_id,
+            Window {
+                model,
+                surface,
+                xdg_surface,
+                toplevel,
+                decoration,
+                buffers: Vec::new(),
+                configured: false,
+                last: None,
+                waiting: None,
+                caption: CaptionState::default(),
+                tone: None,
+                pointer: PointerMapper::new(task_id),
+                // The desktop says when the window is activated, in its configure.
+                lock: crate::pointer_lock::PointerLock::new(task_id, false),
+                held: None,
+                keys: KeyMapper::new(task_id),
+                ime: TextInputV3::new(task_id),
+                ime_cursor: None,
+                last_caption_click: None,
+                dpi_told: false,
+                viewport: None,
+                fractional,
+                caption_layer: None,
+                frame_layer: None,
+                last_gpu: None,
+                gpu_target: None,
+                damage: crate::compositor::frame_damage::FrameDamage::new(),
+                vsync: crate::compositor::host_vsync::PhaseWatch::new(),
+                shown_tone: None,
+                gpu_band: BandSample::default(),
+                band_probed: None,
+                armed: None,
+                pip: None,
+                dialog_owner: None,
+                owned_by: None,
+                own_frame: None,
+                popup_of: None,
+                desktop_frame,
+                content_top: 0,
+                look: crate::window_words::PointerLook::default(),
+                parent: None,
+                place_told: None,
+                overlay: None,
+                title_bar: TitleBar::default(),
+                key_map_caption: None,
+                icon: look.caption_icon(),
+                multiple_windows: look.multiple_windows,
+                title_text: None,
+                band: None,
+            },
+        );
+        self.show_icon(task_id);
+        self.key_map_opened(task_id, package);
+    }
+
+    /// The guest told of `app`: its windows draw its title bar icon and offer New window as it
+    /// says, and so do the windows it opens later.
+    pub fn set_app(&mut self, app: &impl App) {
+        let look = AppLook::of(app);
+        if self.app_looks.get(app.package_name()).is_some_and(|known| {
+            known.caption_icon_png == look.caption_icon_png
+                && known.caption_icon_logo == look.caption_icon_logo
+                && known.caption_whole_png == look.caption_whole_png
+                && known.multiple_windows == look.multiple_windows
+        }) {
+            return;
+        }
+        let shown: Vec<i32> = self
+            .windows
+            .iter_mut()
+            .filter(|(_, window)| window.model.package == app.package_name())
+            .map(|(task_id, window)| {
+                window.icon = look.caption_icon();
+                window.multiple_windows = look.multiple_windows;
+                window.band = None;
+                *task_id
+            })
+            .collect();
+        self.app_looks.insert(app.package_name().to_string(), look);
+        for task_id in shown {
+            self.show_icon(task_id);
+            self.redraw(task_id);
+        }
+    }
+
+    /// Applies one of the window rules' changes.
+    pub fn change(&mut self, change: &WindowChange) {
+        match change {
+            WindowChange::Open {
+                task_id,
+                package_name,
+                title,
+                width,
+                height,
+                ..
+            } => self.open_window(*task_id, package_name, title, (*width, *height)),
+            WindowChange::Retitle { task_id, title } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.model.title = title.clone();
+                    window.toplevel.set_title(title.clone());
+                }
+                self.redraw(*task_id);
+            }
+            WindowChange::Resize {
+                task_id,
+                width,
+                height,
+            } => {
+                // The window takes the size with the task's next frame; until then a window
+                // with no frame yet shows a blank of the size.
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    if window.last.is_none() {
+                        window.model.frame_shown((*width, *height));
+                    }
+                }
+                // The task keeps its size though its window was restored to another: the window
+                // stops waiting for a frame of that.
+                let restoring = |window: &Window| {
+                    window.model.restoring() && window.model.shown != (*width, *height)
+                };
+                if self.windows.get(task_id).is_some_and(restoring) {
+                    if let Some(window) = self.windows.get_mut(task_id) {
+                        window.model.let_go();
+                    }
+                    self.redraw(*task_id);
+                }
+            }
+            WindowChange::Turn {
+                task_id,
+                width,
+                height,
+            } => {
+                // The window turns to the orientation its task's top activity declares, or back.
+                // A Wayland client cannot place its own window, so it keeps the place the
+                // compositor gives it. It takes the size with the task's next frame, and the task
+                // is asked for that size as for any size the window takes.
+                let Some(window) = self.windows.get_mut(task_id) else {
+                    return;
+                };
+                if window.last.is_none() {
+                    window.model.frame_shown((*width, *height));
+                }
+                self.report(FromHost::Resized {
+                    task_id: *task_id,
+                    width: *width,
+                    height: *height,
+                });
+            }
+            WindowChange::Close { task_id } => self.close_window(*task_id),
+            WindowChange::TaskSize {
+                task_id,
+                width,
+                height,
+                max,
+                min,
+                scale,
+            } => {
+                let mut rescaled = false;
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.model.task = (*width, *height);
+                    window.model.max = *max;
+                    window.model.min = *min;
+                    rescaled = window.model.frame_scale != *scale;
+                    window.model.frame_scale = *scale;
+                    window.limits();
+                }
+                // The last frame is shown again at the new scale: a task that keeps its
+                // density and size may draw nothing new for a move.
+                if rescaled {
+                    self.redraw(*task_id);
+                }
+                self.follow_popup(*task_id);
+            }
+            WindowChange::ImeEditor { task_id, editor } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.ime.describe(editor.clone());
+                }
+                // Typing into a text field of the game turns its key map off until the field
+                // loses the focus.
+                self.key_map_text_field(*task_id, editor.kind.takes_text());
+                self.describe_editor(*task_id);
+            }
+            WindowChange::ImeCursor { task_id, cursor } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.ime_cursor = Some(*cursor);
+                }
+                if self.seat_state.keyboard_focus == Some(*task_id) {
+                    self.place_input_method(*task_id);
+                }
+            }
+            WindowChange::CaptionTone { task_id, tone } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.tone = *tone;
+                }
+                self.redraw(*task_id);
+            }
+            // A window that keeps its shape resizes only from its corners, at its ratio.
+            WindowChange::Aspect { task_id, aspect } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.model.aspect = *aspect;
+                }
+            }
+            WindowChange::Mode {
+                task_id,
+                mode,
+                resizable,
+                // This host has no keyboard way to bring a full screen title bar out yet, so
+                // it keeps the top edge reveal whatever the user's setting says.
+                ..
+            } => {
+                let work = self.work_area();
+                let Some(window) = self.windows.get_mut(task_id) else {
+                    return;
+                };
+                window.model.resizable = *resizable;
+                let shown = window.model.mode.app_asks(*mode);
+                let small = window.apply_mode(shown, work);
+                window.limits();
+                self.after_mode(*task_id);
+                // An app overlay window asks its app for no size. What it is shown in depends on
+                // what it is, which the change after this one says (`WindowChange::Overlay`).
+                if shown != WindowMode::Overlay {
+                    self.picture_in_picture(*task_id, small);
+                }
+            }
+            WindowChange::Overlay {
+                task_id,
+                left,
+                top,
+                display,
+                owner_task_id,
+                system_dialog,
+                touchable,
+                ..
+            } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    let overlay = super::pip::OverlayAt {
+                        at: (*left, *top),
+                        display: *display,
+                        about: *owner_task_id,
+                        system_dialog: *system_dialog,
+                        touchable: *touchable,
+                    };
+                    let first = window.overlay.replace(overlay).is_none();
+                    let names = super::desktop_names();
+                    if first
+                        && *system_dialog
+                        && names
+                            .guest_model
+                            .dialog_shows_product(&window.model.package)
+                    {
+                        // About no app: the desktop lists it under the product's own entry.
+                        window.toplevel.set_app_id(names.dialog_app_id.to_string());
+                    }
+                }
+                self.follow_overlay(*task_id);
+            }
+            WindowChange::CaptionMode {
+                task_id,
+                app_drawn,
+                interactive,
+                below,
+                forced,
+            } => {
+                let mut band_changed = false;
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.title_bar.set_mode(*app_drawn, interactive.clone());
+                    window.title_bar.set_below(*below);
+                    // An app that draws its own title bar gets the taller band, and a forced
+                    // one no icon cell; the guest is told the band again when it changed.
+                    band_changed = window.model.set_app(AppTitleBar {
+                        app_drawn: *app_drawn && !*below,
+                        forced: *forced,
+                    });
+                }
+                if band_changed {
+                    self.after_mode(*task_id);
+                } else {
+                    self.redraw(*task_id);
+                }
+            }
+            WindowChange::CaptionBack { task_id, back } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.title_bar.set_back(*back);
+                }
+                self.redraw(*task_id);
+            }
+            WindowChange::AppColor { task_id, color } => {
+                self.key_map_app_color(*task_id, *color);
+            }
+            // The compositor's session sends each window's input to the task it shows (its
+            // `GpuResetWindows`); the window itself has nothing to change.
+            WindowChange::ShownTask { .. } => {}
+            WindowChange::PointerCapture { task_id, captured } => {
+                self.pointer_capture(*task_id, *captured)
+            }
+            WindowChange::Word {
+                task_id,
+                word: WindowWord::OwnedBy(owner),
+            } => {
+                if let Some(window) = self.windows.get_mut(task_id) {
+                    window.owned_by = *owner;
+                }
+                self.follow_owners();
+            }
+            WindowChange::Word {
+                task_id,
+                word: WindowWord::Call(call),
+            } => self.window_call(*task_id, *call),
+            WindowChange::Word {
+                task_id,
+                word: WindowWord::Pointer(look),
+            } => self.window_look(*task_id, look.clone()),
+            WindowChange::Word {
+                task_id,
+                word: WindowWord::OwnFrame(own),
+            } => self.own_frame(*task_id, *own),
+            WindowChange::Word {
+                task_id,
+                word: WindowWord::PopupOf(parent),
+            } => self.popup_of(*task_id, *parent),
+            // The subsystem's key command: the window's key map takes the keys as the keyboard's;
+            // the window is not activated for them.
+            WindowChange::Capture {
+                task_id,
+                capture_id,
+                picture: WindowPicture::Shown,
+            } => self.capture(*task_id, *capture_id),
+            // The desktop suspended the window: it is answered from its next frame.
+            WindowChange::Capture {
+                task_id,
+                capture_id,
+                picture: WindowPicture::Next,
+            } => self.next.wait(*task_id, *capture_id, ()),
+            WindowChange::Capture {
+                capture_id,
+                picture: WindowPicture::Ended,
+                ..
+            } => self.next.ended(*capture_id),
+            WindowChange::Keys {
+                task_id,
+                key_codes,
+                down,
+                press_id,
+            } => self.key_map_press_keys(*task_id, key_codes, *down, *press_id),
+        }
+    }
+
+    /// The user pressed F11 in the task's window.
+    pub(crate) fn toggle_fullscreen(&mut self, task_id: i32) {
+        let work = self.work_area();
+        let small = match self.windows.get_mut(&task_id) {
+            Some(window) => {
+                let shown = window.model.mode.toggle_fullscreen();
+                window.apply_mode(shown, work)
+            }
+            None => return,
+        };
+        self.after_mode(task_id);
+        self.picture_in_picture(task_id, small);
+    }
+
+    /// Asks the task for the small size of a picture-in-picture window, and moves it to a
+    /// surface that stays above the others; or brings its toplevel back when it left
+    /// picture-in-picture.
+    fn picture_in_picture(&mut self, task_id: i32, size: Option<(u32, u32)>) {
+        match size {
+            Some((width, height)) => {
+                self.enter_pip(task_id, (width, height));
+                self.report(FromHost::Resized {
+                    task_id,
+                    width,
+                    height,
+                });
+            }
+            None => self.leave_pip(task_id),
+        }
+    }
+
+    /// Tells the window rules the title bar's band after the mode or the scale changed, and
+    /// draws.
+    pub(crate) fn after_mode(&mut self, task_id: i32) {
+        let caption = self
+            .windows
+            .get_mut(&task_id)
+            .and_then(|window| window.model.caption_change());
+        if let Some(band) = caption {
+            self.report(FromHost::Caption { task_id, band });
+        }
+        self.redraw(task_id);
+    }
+
+    pub(crate) fn close_window(&mut self, task_id: i32) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.task_id == task_id)
+        {
+            self.close_menu();
+        }
+        self.drop_popups(task_id);
+        self.popup_places.remove(&task_id);
+        // The window manager answers the pictures the window owed.
+        self.next.take(task_id);
+        self.leave_pip(task_id);
+        self.key_map_closed(task_id);
+        // A pointer held for a pointer capture is let go with the window.
+        self.lock_closed(task_id);
+        let closed = self.windows.remove(&task_id);
+        // A dialog of the system about the task stands alone before its parent goes.
+        self.follow_dialogs(task_id);
+        self.follow_owners();
+        if let Some(window) = closed {
+            if let Some(viewport) = &window.viewport {
+                viewport.destroy();
+            }
+            if let Some(fractional) = &window.fractional {
+                fractional.destroy();
+            }
+            if let Some(layer) = window.caption_layer {
+                layer.destroy();
+            }
+            if let Some(layer) = window.frame_layer {
+                layer.destroy();
+            }
+            if let Some(decoration) = &window.decoration {
+                decoration.destroy();
+            }
+            window.toplevel.destroy();
+            window.xdg_surface.destroy();
+            window.surface.destroy();
+        }
+        // A dialog of the system that went gives its owner's input back.
+        self.block_owners();
+        self.seat_state.window_gone(task_id);
+    }
+
+    /// Shows a frame of the task in its window.
+    pub fn present(&mut self, task_id: i32, frame: Frame) {
+        if self
+            .windows
+            .get(&task_id)
+            .is_some_and(|w| matches!(w.pip, Some(super::pip::Pip::X11)))
+        {
+            if let Some(x11) = &mut self.x11 {
+                x11.show_pixels(task_id, &frame);
+            }
+            if let Some(window) = self.windows.get_mut(&task_id) {
+                window.model.frame_shown((frame.width, frame.height));
+                // What the window shows now, for a picture of it, as for a GPU frame.
+                window.last_gpu = None;
+                window.last = Some(frame);
+            }
+            return;
+        }
+        // The desktop says when this frame reaches the screen, for the guest's vsync.
+        self.ask_presented(task_id);
+        let shm = self.shm.clone();
+        let qh = self.qh.clone();
+        let viewporter = self.viewporter.clone();
+        if let Some(window) = self.windows.get_mut(&task_id) {
+            window.waiting = Some(frame);
+            window.draw(
+                &shm,
+                &qh,
+                viewporter.as_ref(),
+                self.text.as_ref(),
+                self.dark,
+            );
+        }
+        // The key map's overlay follows the window's size and scale.
+        self.key_map_follow_window(task_id);
+    }
+
+    /// Draws the window again with its last frame: its title bar changed.
+    pub(crate) fn redraw(&mut self, task_id: i32) {
+        let shm = self.shm.clone();
+        let qh = self.qh.clone();
+        let viewporter = self.viewporter.clone();
+        if self
+            .windows
+            .get(&task_id)
+            .is_some_and(|w| matches!(w.pip, Some(super::pip::Pip::X11)))
+        {
+            // The X11 window keeps its last frame, and has no title bar to draw again.
+            return;
+        }
+        if let Some((display_id, frame)) = self.windows.get(&task_id).and_then(|w| w.last_gpu) {
+            // Drawn again whole: the title bar or the size changed around it.
+            let frame = crate::compositor::task_frames::GpuFrame {
+                damage: None,
+                ..frame
+            };
+            self.show_gpu(task_id, display_id, frame, true);
+            return;
+        }
+        if let Some(window) = self.windows.get_mut(&task_id) {
+            if window.waiting.is_none() {
+                window.waiting = window.last.clone();
+            }
+            window.draw(
+                &shm,
+                &qh,
+                viewporter.as_ref(),
+                self.text.as_ref(),
+                self.dark,
+            );
+        }
+    }
+
+    /// Draws every window whose frame waits for a free buffer.
+    pub fn draw_waiting(&mut self) {
+        let shm = self.shm.clone();
+        let qh = self.qh.clone();
+        let viewporter = self.viewporter.clone();
+        for window in self.windows.values_mut() {
+            if window.waiting.is_some() {
+                window.draw(
+                    &shm,
+                    &qh,
+                    viewporter.as_ref(),
+                    self.text.as_ref(),
+                    self.dark,
+                );
+            }
+        }
+    }
+}
+
+impl Window {
+    /// The app's key map as the title bar shows it, while the app has one.
+    pub fn key_map_shown(&self) -> Option<&crate::key_map_hud::CaptionKeyMap> {
+        self.key_map_caption.as_ref().map(|(shown, _)| shown)
+    }
+
+    /// Sets the smallest and largest sizes the desktop may give the window, in logical
+    /// units: the guest's limits for the task, none for a window the user may not resize
+    /// but its own size.
+    fn limits(&self) {
+        let model = &self.model;
+        if !model.resizable && model.mode.effective() == WindowMode::Normal {
+            let (width, height) = model.to_logical(model.fixed_size());
+            self.toplevel.set_min_size(width, height);
+            self.toplevel.set_max_size(width, height);
+            return;
+        }
+        let (min_width, min_height) = model.min.map(|min| model.to_logical(min)).unwrap_or((0, 0));
+        let (max_width, max_height) = model.max.map(|max| model.to_logical(max)).unwrap_or((0, 0));
+        self.toplevel.set_min_size(min_width, min_height);
+        self.toplevel.set_max_size(max_width, max_height);
+    }
+
+    /// Shows the window in `mode`. Returns the size a picture-in-picture window asks the
+    /// task for.
+    fn apply_mode(&mut self, mode: WindowMode, work: (i32, i32)) -> Option<(u32, u32)> {
+        self.model.mode_changed();
+        match mode {
+            WindowMode::Fullscreen => {
+                self.toplevel.set_fullscreen(None);
+                None
+            }
+            // An overlay's window leaves its toplevel for a surface above the others
+            // (`enter_overlay`), at the size its app gave it.
+            WindowMode::Normal | WindowMode::Overlay => {
+                self.toplevel.unset_fullscreen();
+                None
+            }
+            WindowMode::PictureInPicture => {
+                // Wayland lets no window place itself or stay above the others; the window
+                // takes the small size, and the desktop places it.
+                self.toplevel.unset_fullscreen();
+                let (work_width, work_height) = self.model.to_pixels(work);
+                let margin = (f64::from(PIP_MARGIN) * self.model.scale_factor()).round() as i32;
+                let (_, _, width, height) = picture_in_picture_place(
+                    self.model.task,
+                    (0, 0, work_width as i32, work_height as i32),
+                    margin,
+                );
+                Some((width, height))
+            }
+        }
+    }
+
+    /// Draws the waiting frame, with the title bar over it, into a free buffer.
+    /// Whether the window may draw: its first configure has been acknowledged.
+    pub(crate) fn is_configured(&self) -> bool {
+        match &self.pip {
+            Some(pip) => pip.is_configured(),
+            // A popup shows nothing without the popup.
+            None => self.configured && self.popup_of.is_none(),
+        }
+    }
+
+    /// The surface the frames go to: the picture-in-picture surface, else the toplevel's.
+    pub(crate) fn target(&self) -> &WlSurface {
+        self.pip
+            .as_ref()
+            .and_then(|pip| pip.surface())
+            .unwrap_or(&self.surface)
+    }
+
+    /// Takes the toplevel off the screen, for picture-in-picture elsewhere.
+    pub(crate) fn unmap(&mut self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        self.configured = false;
+        self.gpu_target = None;
+        // A toplevel that leaves the screen forgets its parent.
+        self.parent = None;
+        self.buffers.clear();
+        self.model.unmapped();
+        // Its toplevel shows nothing of the frames until it comes back.
+        if let Some(layer) = self.frame_layer.take() {
+            layer.destroy();
+        }
+    }
+
+    /// Puts the toplevel back: a commit with no buffer asks for a new first configure.
+    pub(crate) fn remap(&mut self) {
+        self.surface.commit();
+    }
+
+    pub(crate) fn xdg_surface(&self) -> &XdgSurface {
+        &self.xdg_surface
+    }
+
+    /// The title bar's band as it is now, over a frame of the window's size: premultiplied
+    /// BGRA rows of the layout's width and height, with the layout. `sample` is what the
+    /// frame shows under the band: its fill fills a band the app left empty, and its lightness
+    /// sets the glyphs' tone. The band is drawn again only when something it shows changed.
+    pub(crate) fn band_pixels(
+        &mut self,
+        text: Option<&Text>,
+        sample: BandSample,
+    ) -> (CaptionLayout, &[u8]) {
+        let layout = self.model.caption_layout();
+        let dpi = self.model.dpi();
+        // An app that starts below the title bar has its band filled, whatever the frame shows.
+        let sample = self.title_bar.band_sample(sample, self.tone);
+        self.shown_tone = shown_tone(self.tone, sample, self.title_bar.app_drawn, self.shown_tone);
+        let tone = self.shown_tone.unwrap_or_default();
+        let fill = sample.fill;
+        // How the icon is drawn follows the band, which may have changed under it.
+        let background = background_luminance(sample, self.title_bar.app_drawn, tone);
+        let icon_look = self.icon.look_on_band(layout.icon, background);
+        let key = BandKey {
+            layout,
+            dpi,
+            tone,
+            state: CaptionState {
+                maximized: self.model.states.maximized,
+                active: self.model.states.activated,
+                ..self.caption
+            },
+            title_bar: self.title_bar.clone(),
+            title: self.model.title.clone(),
+            fill,
+            icon: icon_look,
+            key_map: self
+                .key_map_caption
+                .as_ref()
+                .filter(|_| !self.title_bar.app_drawn)
+                .map(|(shown, _)| shown.clone()),
+        };
+        if self.band.as_ref().map(|(drawn, _)| drawn) != Some(&key) {
+            self.update_title_text(&layout, dpi, text);
+            let title = self
+                .title_text
+                .as_ref()
+                .map(|(_, _, coverage)| coverage.as_slice());
+            let icon = icon_look.and_then(|look| self.icon.drawn(look));
+            let mut pixels = self.title_bar.paint(
+                &layout,
+                dpi,
+                tone,
+                &key.state,
+                BandArt { icon, title, fill },
+            );
+            if let (Some(shown), Some((_, words))) = (&key.key_map, &self.key_map_caption) {
+                let look = crate::key_map_hud::TitleBarLook::of(
+                    tone,
+                    key.state.active,
+                    fill.or(sample.band),
+                );
+                key_map_cells(&mut pixels, &layout, dpi, shown, &look, words, text);
+            }
+            self.band = Some((key, pixels));
+        }
+        let pixels = self
+            .band
+            .as_ref()
+            .map_or(&[][..], |(_, pixels)| pixels.as_slice());
+        (layout, pixels)
+    }
+
+    /// The title bar's key map cell at the client pixel (`x`, `y`), while the band shows them.
+    pub(crate) fn key_map_cell_at(&self, x: f64, y: f64) -> Option<crate::key_map_hud::KeyMapCell> {
+        let (shown, _) = self.key_map_caption.as_ref()?;
+        if self.title_bar.app_drawn || !self.model.has_caption() {
+            return None;
+        }
+        let layout = self.model.caption_layout();
+        crate::key_map_hud::KeyMapCells::of(
+            &layout,
+            self.model.dpi(),
+            shown,
+            &crate::key_map_hud::TitleStyle::GNOME,
+        )
+        .at(x, y)
+    }
+
+    /// Lays the app's name out again when it or the room for it changed. An app that draws
+    /// its own title bar shows no name, and a desktop without Pango has none to show.
+    fn update_title_text(&mut self, layout: &CaptionLayout, dpi: u32, text: Option<&Text>) {
+        let Some((_, _, width, height)) = layout.title_rect() else {
+            self.title_text = None;
+            return;
+        };
+        let (Some(text), false) = (text, self.title_bar.app_drawn) else {
+            self.title_text = None;
+            return;
+        };
+        let size = (width, height);
+        let title = &self.model.title;
+        if self
+            .title_text
+            .as_ref()
+            .is_some_and(|(drawn, at, _)| drawn == title && *at == size)
+        {
+            return;
+        }
+        let px = f64::from(scaled(TITLE_TEXT_AT_100, dpi));
+        self.title_text = text
+            .line(title, px, Some(width))
+            .map(|line| (title.clone(), size, place_text(&line, width, height)));
+    }
+
+    fn draw(
+        &mut self,
+        shm: &wayland_client::protocol::wl_shm::WlShm,
+        qh: &QueueHandle<State>,
+        viewporter: Option<&WpViewporter>,
+        text: Option<&Text>,
+        dark: bool,
+    ) {
+        if !self.is_configured() {
+            return;
+        }
+        if self.last_gpu.is_some() && self.waiting.is_none() {
+            return;
+        }
+        self.last_gpu = None;
+        self.gpu_target = None;
+        if let Some(layer) = &mut self.caption_layer {
+            layer.hide();
+        }
+        if let Some(layer) = &mut self.frame_layer {
+            layer.hide();
+        }
+        let (frame, blank) = match self.waiting.take() {
+            Some(frame) => (frame, false),
+            // A desktop app's window comes with its first frame.
+            None if self.model.desktop_app => return,
+            None if self.last.is_none() => {
+                let (width, height) = self.model.shown;
+                (Frame::solid(width, height, BLANK), true)
+            }
+            None => return,
+        };
+        // A task that keeps its density on a monitor of another scale is drawn at the
+        // window's scale; a blank is the window's size already.
+        let scale = self.model.frame_scale;
+        let task = (frame.width, frame.height);
+        let mut shown = if blank {
+            frame.clone()
+        } else if self.pip.is_some() {
+            let size = self.model.frame_in_window(task);
+            self.model.frame_shown(size);
+            if scale == (1, 1) {
+                frame.clone()
+            } else {
+                frame.scaled(size)
+            }
+        } else {
+            let layout = self.model.show_frame(task);
+            if layout.covers() && layout.placement.size == layout.view {
+                frame.scaled(layout.view)
+            } else {
+                let band = self.model.band_rows_in_frame();
+                let sample = frame_band_sample(&frame.pixels, frame.width, frame.height, band);
+                let fill = self.fill(layout, sample, dark);
+                frame.in_window(
+                    layout.view,
+                    layout.placement.origin,
+                    layout.placement.size,
+                    fill,
+                )
+            }
+        };
+        let size = (shown.width, shown.height);
+        self.buffers
+            .retain(|buffer| buffer.size == size || buffer.is_busy());
+        let free = self
+            .buffers
+            .iter()
+            .position(|buffer| buffer.size == size && !buffer.is_busy());
+        let at = match free {
+            Some(at) => at,
+            None if self.buffers.len() < BUFFERS => match ShmBuffer::new(shm, qh, size) {
+                Ok(buffer) => {
+                    self.buffers.push(buffer);
+                    self.buffers.len() - 1
+                }
+                Err(_) => return,
+            },
+            None => {
+                // Every buffer is on screen; the frame waits for one to come back.
+                self.waiting = Some(frame);
+                return;
+            }
+        };
+        if self.model.has_caption() {
+            // The band takes the app's top color when the app leaves it empty.
+            let band = self.model.caption_height();
+            let sample = frame_band_sample(&shown.pixels, shown.width, shown.height, band);
+            let (layout, pixels) = self.band_pixels(text, sample);
+            shown.blend(pixels, (layout.width, layout.height), (0, 0));
+        }
+        let buffer = &mut self.buffers[at];
+        buffer.write(&shown.pixels);
+        buffer.set_busy();
+        let (width, height) = self.model.to_logical(size);
+        let target = (self.pip.as_ref())
+            .and_then(|pip| pip.surface())
+            .unwrap_or(&self.surface)
+            .clone();
+        let viewport = match self.pip.as_mut().and_then(|pip| pip.viewport()) {
+            Some(viewport) => viewport,
+            None => &mut self.viewport,
+        };
+        set_scale(&target, viewport, viewporter, qh, &self.model, size);
+        target.attach(Some(&buffer.buffer), 0, 0);
+        target.damage_buffer(0, 0, size.0 as i32, size.1 as i32);
+        if self.pip.is_none() {
+            self.xdg_surface.set_window_geometry(0, 0, width, height);
+        }
+        target.commit();
+        self.last = Some(frame);
+        // A frame in memory replaced the GPU frame: the next one is drawn whole.
+        self.damage.forget();
+    }
+
+    /// The colour of the window beside its frame, by the rule every host uses.
+    pub(crate) fn fill(&self, layout: FrameLayout, sample: BandSample, dark: bool) -> u32 {
+        let model = super::desktop_names().model;
+        layout.fill(sample, self.title_bar.filled, || {
+            crate::compositor::splash::background(model, dark)
+        })
+    }
+
+    /// Which caption button the pointer is over, if any, for the hover look.
+    pub fn hover(&mut self, button: Option<CaptionButton>) -> bool {
+        if self.caption.hovered == button {
+            return false;
+        }
+        self.caption.hovered = button;
+        true
+    }
+}
+
+impl Dispatch<WlSurface, i32> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlSurface,
+        event: wl_surface::Event,
+        task_id: &i32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let scale = match event {
+            wl_surface::Event::Enter { output } => {
+                let name = wayland_client::Proxy::data::<u32>(&output).copied();
+                name.map(|name| state.output_scale(name))
+            }
+            wl_surface::Event::PreferredBufferScale { factor } => Some(factor.max(1) as u32),
+            _ => None,
+        };
+        let Some(scale) = scale else {
+            return;
+        };
+        let window = state.windows.get(task_id);
+        if window.is_some_and(|window| window.fractional.is_none()) {
+            state.rescaled(*task_id, |model| model.rescale(scale));
+        }
+    }
+}
+
+impl Dispatch<WpFractionalScaleV1, i32> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        task_id: &i32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.rescaled(*task_id, |model| model.rescale_120(scale));
+        }
+    }
+}
+
+impl State {
+    /// Has the desktop say the scale of `surface`, which shows the window of `task_id`, where it
+    /// has scales between the whole ones and the guest draws at them.
+    pub(crate) fn watch_scale(
+        &self,
+        surface: &WlSurface,
+        task_id: i32,
+    ) -> Option<WpFractionalScaleV1> {
+        let manager = self.fractional_scales.as_ref()?;
+        Some(manager.get_fractional_scale(surface, &self.qh, task_id))
+    }
+
+    /// The desktop gave the window of `task_id` a scale, which `take` has its model take.
+    pub(crate) fn rescaled(
+        &mut self,
+        task_id: i32,
+        take: impl FnOnce(&mut Toplevel) -> Option<u32>,
+    ) {
+        let Some(window) = self.windows.get_mut(&task_id) else {
+            return;
+        };
+        if let Some(dpi) = take(&mut window.model) {
+            if window.dpi_told {
+                self.report(FromHost::Dpi { task_id, dpi });
+            }
+            // An app's picture of the pointer has another size at another scale.
+            self.seat_state.reset_shape();
+            self.show_pen_look();
+            self.after_mode(task_id);
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, i32> for State {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        task_id: &i32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let xdg_surface::Event::Configure { serial } = event else {
+            return;
+        };
+        xdg_surface.ack_configure(serial);
+        let task_id = *task_id;
+        let first = match state.windows.get_mut(&task_id) {
+            Some(window) => {
+                window.model.acknowledged();
+                !std::mem::replace(&mut window.configured, true)
+            }
+            None => return,
+        };
+        if first {
+            // The window is open: the window rules hear its DPI and its title bar's height.
+            let (dpi, caption) = match state.windows.get_mut(&task_id) {
+                Some(window) => {
+                    window.dpi_told = true;
+                    window.limits();
+                    (window.model.dpi(), window.model.caption_change())
+                }
+                None => return,
+            };
+            state.report(FromHost::Dpi { task_id, dpi });
+            if let Some(band) = caption {
+                state.report(FromHost::Caption { task_id, band });
+            }
+        }
+        state.redraw(task_id);
+        if first {
+            // The window is on the screen, so it can be the parent of a dialog that was first.
+            state.follow_dialogs(task_id);
+            state.follow_owners();
+            state.follow_popups(task_id);
+        }
+    }
+}
+
+/// The states of an `xdg_toplevel.configure`, from its array of 32-bit values.
+fn states(raw: &[u8]) -> States {
+    let mut states = States::default();
+    for value in raw.chunks_exact(4) {
+        let value = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+        match xdg_toplevel::State::try_from(value) {
+            Ok(xdg_toplevel::State::Maximized) => states.maximized = true,
+            Ok(xdg_toplevel::State::Fullscreen) => states.fullscreen = true,
+            Ok(xdg_toplevel::State::Resizing) => states.resizing = true,
+            Ok(xdg_toplevel::State::Activated) => states.activated = true,
+            Ok(xdg_toplevel::State::Suspended) => states.suspended = true,
+            Ok(
+                xdg_toplevel::State::TiledLeft
+                | xdg_toplevel::State::TiledRight
+                | xdg_toplevel::State::TiledTop
+                | xdg_toplevel::State::TiledBottom,
+            ) => states.tiled = true,
+            _ => {}
+        }
+    }
+    states
+}
+
+impl Dispatch<XdgToplevel, i32> for State {
+    fn event(
+        state: &mut Self,
+        _: &XdgToplevel,
+        event: xdg_toplevel::Event,
+        task_id: &i32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let task_id = *task_id;
+        match event {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states: raw,
+            } => {
+                // What the desktop says of the toplevel is not about a popup, which has another
+                // surface.
+                let Some(window) =
+                    (state.windows.get_mut(&task_id)).filter(|w| w.popup_of.is_none())
+                else {
+                    return;
+                };
+                let maximized = window.model.states.maximized;
+                let activated = window.model.states.activated;
+                let reported = window.model.configure((width, height), states(&raw));
+                let maximized_changed = window.model.states.maximized != maximized;
+                let activated_changed = window.model.states.activated != activated;
+                state.tell_place(task_id, &reported);
+                for report in &reported {
+                    // Losing the activation or being minimized takes the pointer back from a
+                    // pointer capture.
+                    match report {
+                        Reported::Focus(focused) => state.lock_focus(task_id, *focused),
+                        Reported::Shown(shown) => state.lock_shown(task_id, *shown),
+                        _ => {}
+                    }
+                }
+                for report in reported {
+                    let report = match report {
+                        Reported::Resized { width, height } => FromHost::Resized {
+                            task_id,
+                            width,
+                            height,
+                        },
+                        Reported::Dragging(dragging) => FromHost::Dragging { task_id, dragging },
+                        Reported::Focus(focused) => FromHost::Focus { task_id, focused },
+                        Reported::Shown(shown) => FromHost::Shown { task_id, shown },
+                        Reported::Held(held) => FromHost::Held { task_id, held },
+                    };
+                    state.report(report);
+                }
+                if maximized_changed || activated_changed {
+                    state.redraw(task_id);
+                }
+            }
+            // xdg-shell 4 and later: the largest size the compositor suggests for the window,
+            // its output's work area as the compositor sees it. A window that turns takes no
+            // more, so the guest is told in advance a turned size the window can have.
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                if width <= 0 || height <= 0 {
+                    return;
+                }
+                let Some(window) = state.windows.get(&task_id) else {
+                    return;
+                };
+                let (width, height) = window.model.to_pixels((width, height));
+                state.report(FromHost::Room {
+                    task_id,
+                    width,
+                    height,
+                });
+            }
+            xdg_toplevel::Event::Close => {
+                state.lock_close_requested(task_id);
+                state.report(FromHost::Closed { task_id });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Draws the app's key map cells onto the band's `pixels` (premultiplied BGRA, the layout's
+/// width by its height), left of the buttons, in the monospace face.
+fn key_map_cells(
+    pixels: &mut [u8],
+    layout: &CaptionLayout,
+    dpi: u32,
+    shown: &crate::key_map_hud::CaptionKeyMap,
+    look: &crate::key_map_hud::TitleBarLook,
+    _words: &crate::ui_text::key_map::HudText,
+    text: Option<&Text>,
+) {
+    use crate::key_map_hud::{cells_onto_band, shifted, KeyMapCells, TitleStyle};
+    use crate::key_map_overlay::{paint_prims_with_icons, TextImage};
+    use crate::key_map_theme::TitleIcon;
+    let cells = KeyMapCells::of(layout, dpi, shown, &TitleStyle::GNOME);
+    let Some(cover) = cells.cover(dpi) else {
+        return;
+    };
+    let prims = shifted(cells.prims_on(shown, look), (-cover.0 as f32, 0.0));
+    let size = ((cover.1 - cover.0).max(1) as u32, layout.height.max(1));
+    let drawn = paint_prims_with_icons(
+        &prims,
+        size,
+        &mut |words, px, bold, width| {
+            let coverage = text?.paragraph(words, f64::from(px), width, bold)?;
+            Some(TextImage {
+                width: coverage.width,
+                height: coverage.height,
+                alpha: coverage.alpha,
+            })
+        },
+        // Adwaita's symbolic icons from the desktop's icon theme; a theme without one gets
+        // the same symbol from the desktop's fonts.
+        &mut |icon, side| {
+            if let Some(alpha) = crate::compositor::symbolic_icons::coverage(icon, side) {
+                return Some(TextImage {
+                    width: side,
+                    height: side,
+                    alpha: alpha.as_ref().clone(),
+                });
+            }
+            let glyph = match icon {
+                TitleIcon::Help => "?",
+                TitleIcon::Eye => "\u{1f441}",
+                TitleIcon::Pen => "\u{270e}",
+            };
+            let coverage = text?.paragraph(glyph, f64::from(side) * 0.8, side, true)?;
+            Some(TextImage {
+                width: coverage.width,
+                height: coverage.height,
+                alpha: coverage.alpha,
+            })
+        },
+    );
+    cells_onto_band(pixels, layout.width, 0, layout.height, cover, &drawn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lfr4_the_desktops_states_are_read_from_their_numbers() {
+        let raw: Vec<u8> = [1u32, 4, 5, 99]
+            .iter()
+            .flat_map(|state| state.to_ne_bytes())
+            .collect();
+        let read = states(&raw);
+        assert!(read.maximized && read.activated && read.tiled);
+        assert!(!read.fullscreen && !read.resizing && !read.suspended);
+    }
+}

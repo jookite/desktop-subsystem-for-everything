@@ -1,0 +1,45 @@
+[package]
+name = "dsw-system"
+version = "0.1.0"
+description = "Where the files of the guest's system come from: this computer's own Windows, or an image of the user's"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# What the guest's disk is made of.
+dsw-volume = { path = "../volume" }
+# Which release may be started, and what the start asks files for.
+dsw-nt = { path = "../kernel/nt" }
+# Whether an image is the maker's, and whether a file in it is what it was.
+sha1 = "0.11"
+sha2 = "0.11"
+# What the parts of a system say of themselves is XML.
+roxmltree = "0.20"
+
+[target.'cfg(windows)'.dependencies]
+dsx-base = { path = "../../../dsx/base" }
+# The table of the disk, as memory that the host may take back.
+dsx-memory = { path = "../../../dsx/memory" }
+# Whoever reads the disk reads it as any other bytes.
+dsx-files = { path = "../../../dsx/files" }
+windows-sys = { version = "0.61", features = [
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
