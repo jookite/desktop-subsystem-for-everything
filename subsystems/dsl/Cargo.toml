@@ -1,0 +1,33 @@
+# DSL's Rust workspace: the host's side (`host/core/`, the `dsl-hostd` service and the `dsl`
+# command), the guest's first program (`guest/init/`, `dsl-init`), the guest's Wayland
+# compositor (`guest/compositor/`) and what the compositor and the host say to each other
+# (`protocol/windows/`). The shared core's packages are reached by path when a part needs them.
+[workspace]
+resolver = "2"
+members = [
+    "guest/compositor",
+    "guest/cuda",
+    "guest/cuda/calls",
+    "guest/cuda/link",
+    "guest/cuda/nvml",
+    "guest/first-files",
+    "guest/init",
+    "guest/integration",
+    "guest/run",
+    "host/core",
+    "host/cuda",
+    "host/kernel",
+    "host/packaging/windows/actions",
+    "host/packaging/windows/resources",
+    "protocol/base",
+    "protocol/integration",
+    "protocol/run",
+    "protocol/windows",
+]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+rust-version = "1.85"
+publish = false
+

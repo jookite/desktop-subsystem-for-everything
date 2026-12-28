@@ -1,0 +1,55 @@
+[package]
+name = "dsx-memory"
+version = "0.1.0"
+description = "A guest's memory: the pool its kernel hands out pages from, and each process's address space"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[features]
+# Linux only, for a kernel made to be tested: when the host refuses a change of a process's memory, the
+# message says what was done to the page before (looked.linux.rs). It takes some 20 KiB for each process.
+history = []
+
+[target.'cfg(windows)'.dependencies]
+# A section of the paging file that the kernel's process and each guest process map.
+# The computer's physical and installed memory, for `host_facts`.
+# The handler that commits a lent piece's pages as they are first touched.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    # How much a process has worked.
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# A file in memory that the kernel's process and each guest process map.
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The Mac's memory, from sysctl, for `host_facts`.
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests ask the host which pages of the pool hold memory, and who holds a piece of it.
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
