@@ -1,0 +1,126 @@
+[package]
+name = "dsx-window"
+version = "0.1.0"
+description = "One host window for each guest window: the compositor, the title bar, input and text input"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+# The names a subsystem goes by, for what the window manager's keeper says while the guest waits.
+dsx-base.workspace = true
+# An app's name becomes a file's name, which no host may keep for a device.
+dsx-files.workspace = true
+# The buttons of a game controller, which a key map's controls take as well as keys.
+dsx-hal.workspace = true
+# A key map follower watches the service again when it starts listening.
+dsx-process.workspace = true
+# Text input arrives from the local API and goes to the guest as control messages.
+dsx-protocol.workspace = true
+dsx-transport.workspace = true
+# A user's window settings for each app are kept as JSON, and a key map is exported as JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Each background app's notification area icon has a GUID made from a SHA-256 of its package.
+sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The frame surfaces (IOSurface) are made through Objective-C messages, and the Mach service
+# that hands them to window hosts takes only messages from the user's own processes (geteuid).
+objc2 = "0.6"
+block2 = "0.6"
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The desktop libraries (Pango, and the GPU drivers that read a frame's dma-buf back) are
+# loaded at run time; a dma-buf is mapped through libc.
+libloading = "0.8"
+libc = "0.2"
+# The desktop's Wayland client, pure Rust, and the protocols it speaks (xdg-shell,
+# decorations, text-input-v3, tablet-v2, cursor-shape, the layer shell).
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Picture-in-picture windows through XWayland on desktops without a layer shell, with their GPU
+# frames as DRI3 pixmaps. Pure Rust.
+x11rb = { version = "0.13", features = ["dri3", "randr", "render"] }
+# The desktop portal's file chooser, for a key map's import and export. Pure Rust.
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+
+[target.'cfg(windows)'.dependencies]
+# The Windows window code: window classes, properties and messages, the monitors and their
+# scale, the desktop's window events, and the scheduling of the window code's threads.
+windows-sys = { version = "0.61", features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The windows show frames through DirectComposition and Direct3D 11; the Fluent menus and dialogs
+# draw their text with DirectWrite and answer UI Automation as COM objects.
+windows-core = "0.62"
+windows-numerics = "0.3"
+windows = { version = "0.62", features = [
+    # The media controls of the apps that run in the background: SystemMediaTransportControls for
+    # a hidden window, with album art from a stream.
+    "Foundation",
+    "Media",
+    "Storage",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_CompositionSwapchain",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_TextServices",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

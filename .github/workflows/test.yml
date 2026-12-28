@@ -1,0 +1,211 @@
+# The Rust code of this repository, on every host and processor it is made for: the shared core
+# (dsx/) and DSL (subsystems/dsl/). Started by hand; nothing starts it on a push. DSL's kernel and
+# a distribution on it are the DSL test (test-dsl.yml). The settings app of each host is tested on
+# that host.
+name: Test
+
+on:
+  workflow_dispatch:
+  # Another workflow runs it as one of its jobs.
+  workflow_call:
+
+concurrency:
+  # A run in progress always finishes, and only the newest waiting run stays.
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # File and line tables only in the debug builds: backtraces still name the line, and the cached
+  # target folders stay a fraction of their full size.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  rust:
+    name: Test the Rust code (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both processors of Windows and Linux. A Mac's is ARM64 alone: DSL does not run on Macs
+        # with an Intel processor. Only the x64 runners of Windows can run a compartment; the
+        # tests that need one skip themselves elsewhere.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The ARM64 runner image does not always carry a Rust toolchain.
+      - name: Set up Rust for ARM64 Windows
+        if: matrix.os == 'windows-11-arm'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Show the host target
+        run: rustc -vV
+
+      # DSL's compositor reads keymaps with it.
+      - name: Install the library for keymaps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libxkbcommon-dev
+
+      - name: Keep the Rust build between runs
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: |
+            dsx -> target
+            subsystems/dsl -> target
+          key: rust-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/develop' }}
+
+      # On one host only: rustfmt reads every file whatever the target. The shared core's
+      # packages are path dependencies of DSL's, so its workspace is checked by itself.
+      - name: Check the formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          (cd dsx && cargo fmt --all --check)
+          (cd subsystems/dsl && cargo fmt --check)
+
+      - name: Lint the shared core
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Lint DSL
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The host's container starts with a user namespace, which the Linux runners' AppArmor lets
+      # only a program with a profile that allows it make. The package's profile is loaded for
+      # the container's tests, as users have it.
+      - name: Let the container's tests make their user namespace
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash .github/scripts/apparmor/allow-container-tests.sh dsx/target
+
+      # Every test program runs even after one fails, so one run reports all that fail.
+      - name: Test the shared core
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: cargo test --no-fail-fast --workspace
+
+      # The container's guard against the host's own services is attached by a program with the
+      # administrator's rights, as the service has them, so this test runs under sudo for the
+      # runner's user. The others above leave it.
+      - name: Test the container's network as the service starts it
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        timeout-minutes: 10
+        working-directory: dsx
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+        run: cargo test -p dsx-process --test contain_linux -- fr28_ --nocapture
+
+      - name: Test DSL
+        if: ${{ !cancelled() }}
+        working-directory: subsystems/dsl
+        run: cargo test --no-fail-fast --workspace
+
+  scripts:
+    name: Test the scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # Every one runs even after one fails, so one run reports all that fail.
+      - name: Run every test of scripts/tests
+        run: |
+          failed=0
+          for test in scripts/tests/*.test.sh; do
+            echo "== $test"
+            bash "$test" || { echo "::error::$test failed"; failed=1; }
+          done
+          [ "$failed" = 0 ]
+
+  settings:
+    name: Test the settings app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      # The app of each host is a program of its own.
+      matrix:
+        os: [windows-latest, ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the app for Windows
+        if: runner.os == 'Windows'
+        run: dotnet test apps/settings/windows/DsxSettings.Core.Tests/DsxSettings.Core.Tests.csproj
+
+      - name: Build the app for Windows
+        if: runner.os == 'Windows'
+        run: dotnet build apps/settings/windows/DsxSettings/DsxSettings.csproj -c Release -p:Platform=x64 -o .scratch/settings
+
+      - name: Open the app for Windows and take its picture
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .github/scripts/settings/pictures.ps1 "$PWD/.scratch/settings" "$PWD/.scratch/pictures"
+
+      - name: Install GTK
+        if: runner.os == 'Linux'
+        run: |
+          bash .github/scripts/ci/apt-update.sh -q
+          sudo apt-get install -y -q libgtk-4-dev libadwaita-1-dev desktop-file-utils xvfb xdotool imagemagick dbus-x11
+
+      - name: Test the app for Linux
+        if: runner.os == 'Linux'
+        working-directory: apps/settings/linux
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --no-fail-fast
+          cargo build --release
+
+      - name: Put the app for Linux into a package's files
+        if: runner.os == 'Linux'
+        run: |
+          root="$PWD/.scratch/package"
+          bash subsystems/dsl/host/packaging/linux/settings-app.sh apps/settings/linux/target/release/dsx-settings "$root"
+          desktop-file-validate "$root"/usr/share/applications/*.desktop
+          find "$root" -type f
+
+      - name: Open the app for Linux and take its picture
+        if: runner.os == 'Linux'
+        env:
+          GSK_RENDERER: cairo
+        run: >-
+          xvfb-run -s "-screen 0 800x760x24" dbus-run-session --
+          bash .github/scripts/settings/pictures.sh .scratch/package/usr/lib/dsl/bin .scratch/pictures
+
+      - name: Test the app for macOS
+        if: runner.os == 'macOS'
+        run: swift test --package-path apps/settings/macos
+
+      - name: Build the app for macOS
+        if: runner.os == 'macOS'
+        run: |
+          bash apps/settings/macos/packaging/build-app.sh 0.1.0 .scratch/settings
+          plutil -lint ".scratch/settings/DSX Settings.app/Contents/Info.plist"
+          codesign --verify --strict ".scratch/settings/DSX Settings.app"
+
+      - name: Open the app for macOS and take its picture
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/settings/pictures.sh .scratch/settings .scratch/pictures
+
+      - name: Upload the pictures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: settings-app-${{ matrix.os }}
+          path: .scratch/pictures
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 7

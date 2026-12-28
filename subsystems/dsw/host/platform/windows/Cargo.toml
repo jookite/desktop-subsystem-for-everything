@@ -1,0 +1,47 @@
+[package]
+name = "dsw-host"
+version = "0.1.0"
+description = "What a Windows host keeps and shows of the apps of DSW's guest"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dsw"
+path = "src/bin/dsw.rs"
+
+# Without a console: what goes on after `dsw` ended.
+[[bin]]
+name = "dsw-open"
+path = "src/bin/dsw-open.rs"
+
+[dependencies]
+dsw-host-core = { path = "../../core" }
+dsx-base = { path = "../../../../../dsx/base" }
+serde_json = "1"
+# Which files the guest's system is started from, and the maker's page that says which images are theirs.
+dsw-system = { path = "../../../system" }
+dsx-api = { path = "../../../../../dsx/api" }
+
+[build-dependencies]
+dsw-exe-resources = { path = "../../packaging/windows/resources" }
+
+[target.'cfg(windows)'.dependencies]
+# The entries of the start menu.
+dsx-window = { path = "../../../../../dsx/window" }
+# The desktop's lists of the files an app opened, which only its COM objects change.
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

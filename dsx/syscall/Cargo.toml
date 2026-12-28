@@ -1,0 +1,65 @@
+[package]
+name = "dsx-syscall"
+version = "0.1.0"
+description = "A guest process's isolation compartment, and the delivery of its system calls to the guest's kernel"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[features]
+# For a kernel made to be tested: a channel counts what its thread asked for and where the time
+# went, beside the request, for the kernel's process to read (counts.rs). Both processes of a
+# channel are built with it, or neither. Never in a build that ships.
+counts = []
+# On a Linux host, a compartment of KVM's for a guest whose kernel is not Linux. The programs of the
+# guests whose kernel is Linux are built without it: they open none.
+compartment-on-linux = []
+
+[dependencies]
+dsx-memory.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The shared memory of a channel and of a line of stops, and what a compartment asks the
+# system beside Hypervisor.framework.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# The Windows Hypervisor Platform, which runs a compartment's code, and the shared memory and
+# events of a channel to the kernel's process.
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_System_Hypervisor",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    # The host's clock as both processes of a channel read it, for `counts`.
+    "Win32_System_Performance",
+    # Which processors are two threads of one core, for the counter.
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    # The cycles a thread was on a processor for, for `counts`.
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# seccomp and the signals that catch a guest thread's calls, the futex of a channel, and the file
+# in memory it is.
+libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# Which of the computer's processors are fast, for examples/cost.rs, and the host's clock that a
+# process's creation is told by and the time a thread ran, for examples/start.rs.
+windows-sys = { version = "0.61", features = [
+    # The test that has a process hold none of its pages while code writes to them.
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
+] }
+
+# It leaves pages out of what is taken up, which only a build that counts can.
+[[example]]
+name = "take_up"
+required-features = ["counts"]

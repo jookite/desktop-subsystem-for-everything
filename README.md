@@ -23,7 +23,8 @@ with that system's real kernel and real libraries underneath. It sits between a 
 and a compatibility layer: it is not a virtual machine, and it does not reimplement the
 guest the way Wine does.
 
-DSX is in design. Nothing is released yet.
+DSX is at its first pre-release, [v0.0.1](https://github.com/thisisthepy/desktop-subsystem-for-everything/releases/tag/v0.0.1).
+DSL runs Linux apps. DSW and DSG run no app yet.
 
 ## Guests
 
@@ -60,8 +61,8 @@ carry ` (Sandbox)` after their names.
 ## What makes it different
 
 - **The real kernel runs as one host process.** For Linux, only the kernel's `arch/` is
-  new; everything above it is the real kernel. DSW patches the real Windows NT kernel's
-  hardware layer at install time. DSG runs the real XNU.
+  new; everything above it is the real kernel. DSG runs the real XNU. How DSW runs Windows is
+  still being decided.
 - **Each guest process is a host process with an isolation compartment.** The CPU's
   virtualization feature catches every system call of unchanged app code and hands it to
   the kernel process. The compartment holds no kernel, so there is no VM to boot.
@@ -91,7 +92,7 @@ Canonical ends its standard support.
 
 ### DSW
 
-DSW chooses the Windows build it runs and fits its kernel patches to that build.
+DSW chooses the Windows build it runs, and changes none of its files.
 
 <p align="center">
   <img src=".github/assets/dsw-support.svg" alt="DSW supports version 26H2" width="860">
@@ -129,11 +130,18 @@ fix in hand.
   Open bug fixes against `preview` and new features against `develop`, with one logical change per commit and a test for
   every behaviour change. Generated protocol code is never edited by hand. Please do not use
   em dashes in text: a repository check rejects them.
+- **How we work.** We use three practices together:
+  - **SDD (Spec Driven Development)**: the requirement is written down and agreed before the code.
+  - **TDD (Test Driven Development)**: a failing test comes first, and the change makes it pass.
+  - **NDD (No-Drift Development)**: a feature branch is merged into `develop` right away, and what is still missing is fixed on a new branch. Only a branch that would break other work stays open, and it keeps merging `develop` into itself.
 
 ## License
 
 [Apache-2.0](https://github.com/thisisthepy/desktop-subsystem-for-everything/blob/main/LICENSE).
 Each third-party component keeps its own licence.
+
+On a Windows host, a guest's files at `\\dsx` are shown through WinFsp:
+[WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos](https://github.com/winfsp/winfsp).
 
 ## Trademarks
 

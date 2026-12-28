@@ -1,0 +1,86 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0 */
+#ifndef _ASM_HOSTED_DIRECT_H
+#define _ASM_HOSTED_DIRECT_H
+
+#include <linux/types.h>
+
+#include <asm/inside.h>
+
+/*
+ * The memory of the current task's program, used where it is by the kernel's code inside the program's
+ * compartment (asm/inside.h). What cannot be done this way is left to the caller, who does it as code
+ * outside does. Neither waits, and neither has the program's memory open longer than an instruction or
+ * a run of bytes takes.
+ */
+
+/* Which way the bytes go: out of the program's memory, into it, or zeros into it. */
+enum { FROM_USER, TO_USER, CLEAR_USER };
+
+/* How many of the `count` bytes from `address` on were done, from the first. */
+unsigned long hosted_direct_bytes(unsigned long address, void *kernel, unsigned long count, int what);
+
+/*
+ * Puts `new` in the word at `address` if it holds `*old`, in one step; what it held goes to `*old`.
+ * False when nothing was done.
+ */
+bool hosted_direct_cmpxchg(unsigned long address, u32 *old, u32 new);
+
+#ifdef CONFIG_HOSTED_DOOR
+/*
+ * mm/direct_x86_64.S and mm/direct_arm64.S. The copies and the one that clears return how many bytes are
+ * left. The last argument is what each processor's needs to know of the thread.
+ *
+ * hosted_ring(), in a compartment: has the program's process wake processor `cpu`, which sleeps in the
+ * host, and goes on. False, with nothing done, outside of one.
+ */
+#ifdef CONFIG_HOSTED_ARM64
+/* Where the word is that says whether the thread is in its compartment. */
+typedef const u32 *hosted_direct_told;
+#define HOSTED_DIRECT_TOLD	(&current->thread.door.state)
+unsigned long hosted_direct_from(void *kernel, const void *user, unsigned long count,
+				 hosted_direct_told told);
+unsigned long hosted_direct_to(void *user, const void *kernel, unsigned long count,
+			       hosted_direct_told told);
+bool hosted_direct_ring(unsigned long cpu, hosted_direct_told told);
+#define hosted_ring(cpu)	hosted_direct_ring(cpu, HOSTED_DIRECT_TOLD)
+/* The counter as the program reads it, or HOSTED_NO_CYCLES outside. */
+u64 hosted_direct_counter(hosted_direct_told told);
+/* Has every processor forget what it looked up in the kernel's tables of the compartment. False outside. */
+bool hosted_direct_forget(hosted_direct_told told);
+#else
+/* Whether the processor refuses a program's memory unless it is opened (SMAP). */
+typedef bool hosted_direct_told;
+#define HOSTED_DIRECT_TOLD	hosted_inside_smap
+unsigned long hosted_direct_copy(void *to, const void *from, unsigned long count,
+				 hosted_direct_told told);
+#define hosted_direct_from	hosted_direct_copy
+#define hosted_direct_to	hosted_direct_copy
+bool hosted_ring(unsigned long cpu);
+/*
+ * hosted_entry_new() (asm/change_queue.h), where the compartment's first page is at `base`: 0 when it was done.
+ */
+unsigned long hosted_direct_entry(unsigned long guest, unsigned long beside, unsigned long offset,
+				  unsigned long base);
+#endif
+unsigned long hosted_direct_clear(void *user, unsigned long count, hosted_direct_told told);
+bool hosted_direct_word(u32 *word, u32 *old, u32 new, hosted_direct_told told);
+
+/* Instructions from `begin` up to `end`, and where to go on from any of them, each from its own place. */
+struct hosted_direct_way {
+	s32 begin, end, fixup;
+};
+extern const struct hosted_direct_way hosted_direct_ways[], hosted_direct_ways_end[];
+#endif
+
+/*
+ * Whether the window shows all of the `count` bytes from `address`, for a program whose addresses end
+ * at `end`. An address behind them would lead to the kernel's own.
+ */
+static inline bool hosted_direct_has(unsigned long address, unsigned long count, unsigned long end)
+{
+	if (address >= end || count > end - address)
+		return false;
+	return address + count <= HOSTED_INSIDE_GAP || address >= HOSTED_INSIDE_GAP_END;
+}
+
+#endif
